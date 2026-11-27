@@ -117,8 +117,14 @@ bin/
   delve-desk                desktop agent in the operator's session: shows the phone's
                             notifications with their apps' icons (two verbs, asks the
                             backend on the loopback)
+  delve-term                tells the backend which commands run in the operator's
+                            terminals and that they ended (called by the zsh hook; as
+                            `delve-progress` by a script that says how far it is)
   render-sudoers            fills etc/sudoers.d/agent.template from site.env, checks disks exist
   wait-llama.sh             ExecStartPre: wait up to 120 s for llama-server /health
+shell/
+  delve-term.zsh            zsh hook (preexec / precmd): reports the commands that run
+                            longer than 10 s; sourced from the operator's ~/.zshrc
 etc/
   gai.conf.fragment         prefer IPv4 in getaddrinfo()
   ssh/sshd_config.d/        key-only SSH; 30-delve.conf: OpenSSH on 22 and 2222 (the app's terminal)
@@ -364,7 +370,22 @@ This is a record of a working setup, not a turnkey installer. Paths use
     `python3 -I ~/.hermes/scripts/news_texts.py --dry-run` (what would be fetched) and,
     after a run, `tail ~/.hermes/logs/news.log` (`texts: N of M asked (ok …)`). Without
     the venv the job logs `render_unavailable` and the stories wait.
-23. **Reboot without logging in**, connect over SSH, run `ops/post-boot-check.sh`.
+23. **Terminal reports (Delve T6, D-60):** needs the desktop agent's token (step 20) and a
+    backend of API 25. `sudo install -m 0755 bin/delve-term /usr/local/lib/delve/delve-term`,
+    `sudo ln -sf /usr/local/lib/delve/delve-term /usr/local/bin/delve-progress`,
+    `sudo install -D -m 0644 shell/delve-term.zsh /usr/local/share/delve/delve-term.zsh`;
+    check with `/usr/local/lib/delve/delve-term --check` (`settings: ok`, `backend: ok`).
+    Then the last line of `~/.zshrc`:
+    `[[ -r /usr/local/share/delve/delve-term.zsh ]] && source /usr/local/share/delve/delve-term.zsh`.
+    Every new interactive zsh takes part from then on (tmux panes that are already open:
+    `source ~/.zshrc` in them, or `tmux kill-server` and open them again). Try it:
+    `sleep 25` - the Delve apps list it after 15 seconds, the phone is told when it ends;
+    `sh -c 'for i in 1 2 3; do delve-progress $i/3; sleep 8; done'` shows its progress.
+    Programs one sits in front of (editors, pagers, `ssh`, `git log`, a followed log) are
+    never reported; add your own before or after the `source` line:
+    `DELVE_TERM_IGNORE+=("flutter run" "npm run dev")`. `DELVE_TERM_OFF=1` turns it off
+    in one shell. A command typed with a leading space is reported without its text.
+24. **Reboot without logging in**, connect over SSH, run `ops/post-boot-check.sh`.
 
 ## Tests
 
@@ -373,6 +394,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | `tests/test_agentcards.py` | CI + host | plugin tool: validation, event building, JSONL store (temp dir) |
 | `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/` |
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
+| `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
 | `tests/test_water_schema.py` | CI + host | `water` payload validator: ranges, types, time window, unknown fields |
 | `tests/test_water_level.py` | CI + host | gauge table parser against the synthetic fixture + 13 malformed variants |
@@ -391,7 +413,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 The offline tests use only the standard library and run from any directory:
 
 ```sh
-for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_desk test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
+for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_desk test_delve_term test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
 ```
 
 The on-host tests need the live Hermes install (its Python and modules) or the running

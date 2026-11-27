@@ -427,6 +427,29 @@ the first live run (11-18, 40 stories) hung in Playwright's WebSocket routing on
 News page and lost everything at the time limit - WebSockets are no longer routed there
 (the proxy's address guard still applies), and a cut run keeps what it did.
 
+## Terminal reports (Delve T6)
+
+**D-60 The shell says which commands run; the desktop agent's token carries it.** A zsh
+hook in the operator's interactive shells (`shell/delve-term.zsh`) reports a command once
+it ran 10 seconds, every minute after, and its end; `bin/delve-term` posts that to the
+backend on the loopback with the token of D-53 (role `desk`), which it reads from
+`~/.config/delve/desk.env` itself - the token is in no shell's environment. The token
+now opens one more route (`POST /api/v1/desk/jobs`), still nothing of the app's. What
+this adds to the exposure: the text of long-running commands reaches the backend's
+memory and, at their end, the phone (FCM) - the operator's own choice, with three ways
+out: a leading space keeps a command's text on the machine, `command_in_push` keeps
+every text out of the push, `DELVE_TERM_OFF` or `DELVE_TERM_IGNORE` keep a shell or a
+program out altogether. The backend stores and logs nothing of a command. The hook
+costs a prompt nothing it can feel: under the floor one waiting subshell is started and
+killed and no program runs; the reports run in the background, disowned, and never
+print or fail.
+
+**D-61 All of the operator's shells, not only the app's tabs.** The first plan marked
+the tmux sessions the app opens; the operator chose every zsh, in tmux or not, always
+reporting. The backend still tells the phone only (the desktop app is where the command
+ran), never for a command ended with Ctrl+C or suspended with Ctrl+Z - the operator
+was at the keyboard.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -453,4 +476,5 @@ News page and lost everything at the time limit - WebSockets are no longer route
 | Hermes' own `memory` toolset as the profile's store | deferred | only the agent would see it (not the General chats) and the 27B would write it unsupervised; kept off, to be looked at again for "remember this" (D-56) |
 | Backend fetching the news feeds itself | rejected | no URL guard, no Chromium, it holds the database and tokens; the agent's user collects (D-58) |
 | Browser user agent or unofficial API tokens for feeds that refuse | rejected | a refusing feed stays out; Reddit's API needs approval since 2025-11 (D-58) |
+| The app watching its terminal's output for the end of a command | rejected | a phone app in the background or closed sees nothing; the shell knows for certain (D-60) |
 | Tailscale SSH for the app's terminal | rejected | any app on the phone's VPN could log in; the SSH library does not do its check mode (D-48) |

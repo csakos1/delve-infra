@@ -1,0 +1,268 @@
+#!/usr/bin/python3 -I
+"""Delve terminal reports: tells the backend which commands run in the operator's
+terminals, how far they are, and that they ended (T6, D-60).
+
+The zsh hook (`shell/delve-term.zsh`) calls this in the background - never in the way of
+the prompt - and a script may call it itself to say how far it is:
+
+    delve-term running --id=ID --started=EPOCH [--command=...] [--session=...] ...
+    delve-term done    --id=ID --started=EPOCH --exit=N --duration=S [...]
+    delve-progress 37/120 [note ...]      the same program under its other name
+    delve-progress 45%
+    delve-progress "writing the report"
+    delve-term --check                    the settings and one request
+
+`delve-progress` finds its command by `$DELVE_JOB`, which the hook exports for the command
+it starts. Without it - a script run by cron, by a unit, in a shell without the hook - it
+does nothing and exits 0: a script may call it anywhere.
+
+The backend is asked on the loopback (`POST /api/v1/desk/jobs`) with the desktop agent's
+token: `~/.config/delve/desk.env` (mode 0600; DELVE_DESK_TOKEN, DELVE_DESK_URL - see
+`etc/delve/desk.env.example`). This program reads that file itself, so the token is in no
+shell's environment. Only a loopback http address is accepted.
+
+It never fails loudly: a backend that is down, a missing token or a refused request end
+with exit 0 and no output (`--check` and `--verbose` say what happened). Nothing is
+written anywhere. Only the standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+DEFAULT_URL = "http://127.0.0.1:8700"
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+ENV_FILE = "~/.config/delve/desk.env"
+HTTP_TIMEOUT_S = 3.0
+TOKEN_RE = re.compile(r"dlv_[A-Za-z0-9_-]{20,124}")
+ID_RE = re.compile(r"[A-Za-z0-9_.:-]{4,64}")
+COUNT_RE = re.compile(r"(\d+(?:\.\d+)?)(?:/(\d+(?:\.\d+)?)|(%))?")
+# what the backend takes at most (it cuts further for showing)
+COMMAND_MAX, PLACE_MAX, CWD_MAX, NOTE_MAX = 4000, 200, 4096, 400
+
+
+class TermError(Exception):
+    pass
+
+
+def read_env(path: str) -> dict[str, str]:
+    """KEY=VALUE lines of the agent's environment file ({} when it cannot be read)."""
+    out: dict[str, str] = {}
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]
+                out[key.strip()] = value
+    except OSError:
+        pass
+    return out
+
+
+def settings(env: Mapping[str, str]) -> tuple[str, str]:
+    """(base url, token) or TermError."""
+    token = env.get("DELVE_DESK_TOKEN", "").strip()
+    if not TOKEN_RE.fullmatch(token):
+        raise TermError("DELVE_DESK_TOKEN is missing or not a device token (dlv_...)")
+    url = env.get("DELVE_DESK_URL", "").strip() or DEFAULT_URL
+    parts = urllib.parse.urlsplit(url)
+    if (
+        parts.scheme != "http"
+        or parts.hostname not in LOOPBACK_HOSTS
+        or parts.username is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise TermError("DELVE_DESK_URL must be http://127.0.0.1:<port> (loopback only)")
+    return url.rstrip("/"), token
+
+
+def post(base: str, token: str, body: Mapping[str, Any], timeout: float = HTTP_TIMEOUT_S) -> int:
+    """POST the report; the status. No proxy from the environment, no redirects."""
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    request = urllib.request.Request(  # noqa: S310  # loopback http, checked in settings()
+        base + "/api/v1/desk/jobs",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            response.read(4096)
+            return int(response.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except (OSError, ValueError) as exc:
+        raise TermError(f"the backend does not answer: {exc}") from exc
+
+
+def _cut(value: str | None, limit: int) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    return value[:limit] if value else None
+
+
+def place(args: argparse.Namespace) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name, limit in (
+        ("command", COMMAND_MAX),
+        ("session", PLACE_MAX),
+        ("window", PLACE_MAX),
+        ("terminal", PLACE_MAX),
+        ("tty", PLACE_MAX),
+        ("cwd", CWD_MAX),
+    ):
+        value = _cut(getattr(args, name), limit)
+        if value is not None:
+            out[name] = value
+    return out
+
+
+def progress_body(job: str, words: Sequence[str]) -> dict[str, Any]:
+    """`37/120 note`, `45% note`, `12 note` or a note alone; TermError for nothing."""
+    body: dict[str, Any] = {"event": "progress", "id": job}
+    rest = list(words)
+    if rest and (m := COUNT_RE.fullmatch(rest[0])):
+        done, total, percent = m.groups()
+        body["done"] = float(done)
+        if percent:
+            body["total"] = 100.0
+        elif total is not None and float(total) > 0:
+            body["total"] = float(total)
+        rest = rest[1:]
+    note = _cut(" ".join(rest), NOTE_MAX)
+    if note is not None:
+        body["note"] = note
+    if "done" not in body and "note" not in body:
+        raise TermError("say how far: delve-progress 37/120 [note], 45%, or a note")
+    return body
+
+
+def report_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="delve-term", add_help=True)
+    p.add_argument("--check", action="store_true")
+    p.add_argument("--verbose", action="store_true")
+    sub = p.add_subparsers(dest="event")
+    for name in ("running", "done"):
+        s = sub.add_parser(name)
+        s.add_argument("--id", required=True)
+        s.add_argument("--started", required=True, type=float)
+        for opt in ("command", "session", "window", "terminal", "tty", "cwd"):
+            s.add_argument(f"--{opt}")
+        if name == "done":
+            s.add_argument("--exit", required=True, type=int)
+            s.add_argument("--duration", required=True, type=float)
+    return p
+
+
+def report_body(args: argparse.Namespace) -> dict[str, Any]:
+    if not ID_RE.fullmatch(args.id):
+        raise TermError("--id: 4-64 of letters, digits and _ . : -")
+    body: dict[str, Any] = {"event": args.event, "id": args.id, "started_at": args.started}
+    body.update(place(args))
+    if args.event == "done":
+        body["exit_code"] = min(255, max(0, args.exit))
+        body["duration_s"] = max(0.0, args.duration)
+    return body
+
+
+def send(body: Mapping[str, Any], env: Mapping[str, str], *, loud: bool) -> int:
+    """0 always unless `loud`: then 1 with the reason on stderr when it did not arrive."""
+    try:
+        base, token = settings(env)
+        status = post(base, token, body)
+        if status != 200:
+            raise TermError(f"the backend answered {status}")
+    except TermError as exc:
+        if loud:
+            print(f"delve-term: {exc}", file=sys.stderr)
+            return 1
+    return 0
+
+
+def check(env: Mapping[str, str]) -> int:
+    try:
+        base, token = settings(env)
+    except TermError as exc:
+        print(f"settings: {exc}")
+        return 1
+    print(f"settings: ok ({base}, a token of {len(token)} characters)")
+    try:
+        # a progress report for a command nobody runs: accepted and forgotten
+        status = post(base, token, {"event": "progress", "id": "check-0000", "note": "check"})
+    except TermError as exc:
+        print(f"backend: {exc}")
+        return 1
+    if status == 404:
+        print("backend: no /api/v1/desk/jobs (older than API 25)")
+        return 1
+    if status == 401:
+        print("backend: the token is rejected (role desk? revoked?)")
+        return 1
+    if status != 200:
+        print(f"backend: answered {status}")
+        return 1
+    print("backend: ok")
+    return 0
+
+
+def main(argv: Sequence[str], environ: Mapping[str, str]) -> int:
+    name = os.path.basename(argv[0]) if argv else "delve-term"
+    env = {**read_env(ENV_FILE), **{k: v for k, v in environ.items() if k == "DELVE_DESK_URL"}}
+    if name == "delve-progress":
+        words = list(argv[1:])
+        loud = bool(words) and words[0] == "--verbose"
+        if loud:
+            words = words[1:]
+        if words and words[0] in ("-h", "--help"):
+            print("usage: delve-progress DONE[/TOTAL] [note ...] | N% [note ...] | note ...")
+            return 0
+        job = environ.get("DELVE_JOB", "")
+        if not ID_RE.fullmatch(job):
+            if loud:
+                print("delve-progress: no DELVE_JOB (not started from a shell with the hook)",
+                      file=sys.stderr)  # fmt: skip
+            return 0
+        try:
+            body = progress_body(job, words)
+        except TermError as exc:
+            print(f"delve-progress: {exc}", file=sys.stderr)
+            return 2
+        return send(body, env, loud=loud)
+    args = report_parser().parse_args(list(argv[1:]))
+    if args.check:
+        return check(env)
+    if args.event is None:
+        print("delve-term: running | done | --check (see the head of this file)", file=sys.stderr)
+        return 2
+    try:
+        body = report_body(args)
+    except TermError as exc:
+        print(f"delve-term: {exc}", file=sys.stderr)
+        return 2
+    return send(body, env, loud=args.verbose)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv, os.environ))
