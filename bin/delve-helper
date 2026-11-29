@@ -33,6 +33,12 @@ HERMES_BIN (for the agent.* verbs), AGENT_HERMES_HOME (for agent.cron.list; defa
 /home/<AGENT_USER>/.hermes), LLAMA_PRESET_DIR (default
 /home/<LLAMA_USER>/.config/delve/llama), LLAMA_MIN_CTX (the context a preset needs to be
 usable; default and lower bound 65536).
+
+The user managers (D-62): what this helper asks of the llama user's and the agent's
+systemd it sends to that user's side, `delve-helper-user@<user>.socket` - this same file
+started as `--user-bridge` with that user's uid, which runs `systemctl --user …` or
+`systemd-run --user …` there and nothing else. Without that socket the helper goes through
+the system manager as before (`--user -M <user>@`), which opens a login session per call.
 Only the standard library is used; no shell is involved.
 """
 
@@ -42,8 +48,11 @@ import json
 import os
 import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -63,6 +72,19 @@ PYTHON = "/usr/bin/python3"
 LN = "/usr/bin/ln"
 SELF = "/usr/local/lib/delve/delve-helper"  # where the units install this file
 PROC = "/proc"  # replaced in tests
+
+# the user side (D-62): one socket per user, root's alone
+USER_SOCKET_DIR = "/run/delve-helper-user"  # replaced in tests
+BRIDGE_PROGRAMS = (SYSTEMCTL, SYSTEMD_RUN)
+BRIDGE_MAX_REQUEST = 64 * 1024
+BRIDGE_MAX_OUTPUT = 4 * 1024 * 1024
+BRIDGE_MAX_ARGS = 64
+BRIDGE_MAX_TIMEOUT_S = 40
+BRIDGE_CONNECT_S = 2
+BRIDGE_IDLE_S = 300
+BRIDGE_PEERS = (0,)  # who may ask; replaced in tests
+# never the way out of the user's own manager
+BRIDGE_REFUSED = ("-M", "--machine", "-H", "--host", "--system", "--global")
 
 CHILD_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -181,6 +203,195 @@ def _first_line(text: str) -> str:
     return ""
 
 
+# --- the user managers (D-62) ---------------------------------------------------------
+
+
+def _bridge_socket(user: str) -> str:
+    return os.path.join(USER_SOCKET_DIR, user + ".sock")
+
+
+def _receive(conn: socket.socket, limit: int) -> bytes:
+    """One line, or everything up to the end of the stream; at most `limit` + 1 bytes."""
+    data = b""
+    while len(data) <= limit and not data.endswith(b"\n"):
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def _ask_bridge(
+    user: str, argv: Sequence[str], timeout: float
+) -> subprocess.CompletedProcess[str] | None:
+    """The command's result from <user>'s side; None when that side is not there."""
+    path = _bridge_socket(user)
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.settimeout(BRIDGE_CONNECT_S)
+        try:
+            conn.connect(path)
+        except OSError as exc:
+            if os.path.isdir(USER_SOCKET_DIR):  # installed, but this one does not answer
+                reason = exc.strerror or type(exc).__name__
+                print(f"user side of {user} not reachable ({reason}): using -M", file=sys.stderr)
+            return None
+        try:
+            conn.settimeout(timeout + 5)
+            request = {"argv": list(argv), "timeout": timeout}
+            conn.sendall(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
+            raw = _receive(conn, BRIDGE_MAX_OUTPUT + 64 * 1024)
+        except TimeoutError as exc:
+            raise HelperError("timeout", f"{argv[0]} did not finish in {timeout:g} s") from exc
+        except OSError as exc:
+            raise HelperError("failed", f"user side of {user}: {exc.strerror or exc}") from exc
+    finally:
+        conn.close()
+    try:
+        answer = json.loads(raw.decode("utf-8"))
+        if "error" in answer:
+            code = answer["error"] if answer["error"] in ("timeout", "failed") else "failed"
+            raise HelperError(code, str(answer.get("message") or "user side failed")[:300])
+        return subprocess.CompletedProcess(
+            list(argv), int(answer["rc"]), str(answer["out"]), str(answer["err"])
+        )
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError) as exc:
+        raise HelperError("failed", f"user side of {user}: unexpected answer") from exc
+
+
+def _as_user(user: str, argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """`systemctl --user …` / `systemd-run --user …` in <user>'s manager: through that user's
+    side when it is installed, else through the system manager (`-M <user>@`)."""
+    argv = list(argv)
+    if argv[0] not in BRIDGE_PROGRAMS or argv[1:2] != ["--user"]:
+        raise HelperError("failed", "not a user manager command")
+    answer = _ask_bridge(user, argv, timeout)
+    if answer is not None:
+        return answer
+    return RUN([argv[0], "--user", "-M", f"{user}@", *argv[2:]], timeout)
+
+
+def bridge_env(uid: int) -> dict[str, str]:
+    runtime = f"/run/user/{uid}"
+    return {
+        **CHILD_ENV,
+        "XDG_RUNTIME_DIR": runtime,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+    }
+
+
+def bridge_request(raw: bytes) -> tuple[list[str], float]:
+    """A request of the user side -> (argv, timeout); HelperError("bad_request") otherwise."""
+    if len(raw) > BRIDGE_MAX_REQUEST:
+        raise HelperError("bad_request", "request too long")
+    try:
+        req = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HelperError("bad_request", "request is not a JSON line") from exc
+    if not isinstance(req, dict) or set(req) != {"argv", "timeout"}:
+        raise HelperError("bad_request", 'expected {"argv": [...], "timeout": <seconds>}')
+    argv, timeout = req["argv"], req["timeout"]
+    if (
+        not isinstance(argv, list)
+        or not 3 <= len(argv) <= BRIDGE_MAX_ARGS
+        or not all(isinstance(a, str) and a and "\0" not in a for a in argv)
+    ):
+        raise HelperError("bad_request", "argv is not a list of 3 to 64 strings")
+    if argv[0] not in BRIDGE_PROGRAMS or argv[1] != "--user":
+        raise HelperError("bad_request", "only `systemctl --user` and `systemd-run --user`")
+    options = argv[2 : argv.index("--")] if "--" in argv else argv[2:]
+    for arg in options:
+        if arg.split("=", 1)[0] in BRIDGE_REFUSED or arg.startswith(("-M", "-H")):
+            raise HelperError("bad_request", f"{arg.split('=', 1)[0]} is not allowed here")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 1 <= timeout <= BRIDGE_MAX_TIMEOUT_S
+    ):
+        raise HelperError("bad_request", "timeout is not 1 to 40 seconds")
+    return argv, float(timeout)
+
+
+def bridge_answer(raw: bytes, uid: int | None = None) -> dict[str, Any]:
+    """One request of the user side -> its answer (the command runs here, as this user)."""
+    try:
+        argv, timeout = bridge_request(raw)
+        try:
+            p = subprocess.run(
+                argv,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env=bridge_env(os.getuid() if uid is None else uid),
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HelperError("timeout", f"{argv[0]} did not finish in {timeout:g} s") from exc
+        except OSError as exc:
+            raise HelperError("failed", f"{argv[0]}: {exc.strerror or exc}") from exc
+        if len(p.stdout) > BRIDGE_MAX_OUTPUT:
+            raise HelperError("failed", f"{argv[0]}: output too large")
+        return {"rc": p.returncode, "out": p.stdout, "err": p.stderr[:8192]}
+    except HelperError as exc:
+        return {"error": exc.code, "message": exc.message}
+
+
+def _peer_uid(conn: socket.socket) -> int:
+    cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    uid: int = struct.unpack("3i", cred)[1]
+    return uid
+
+
+def bridge_serve(conn: socket.socket) -> None:
+    """One connection of the user side: one request, one answer. Only failures are logged
+    (the helper that asked logs every verb)."""
+    started = time.monotonic()
+    try:
+        conn.settimeout(READ_TIMEOUT_S)
+        if _peer_uid(conn) not in BRIDGE_PEERS:
+            out: dict[str, Any] = {"error": "bad_request", "message": "not for this caller"}
+            raw = b""
+        else:
+            raw = _receive(conn, BRIDGE_MAX_REQUEST).strip()
+            out = bridge_answer(raw)
+        conn.settimeout(None)
+        conn.sendall(json.dumps(out, separators=(",", ":")).encode("utf-8") + b"\n")
+        if "error" in out or out.get("rc") != 0:
+            try:
+                what = " ".join(os.path.basename(a) for a in json.loads(raw)["argv"][:4])[:80]
+            except (ValueError, KeyError, TypeError):
+                what = "?"
+            ms = round((time.monotonic() - started) * 1000)
+            print(f"bridge {what!r} result={out.get('error') or out.get('rc')} ms={ms}", file=sys.stderr)
+    except OSError as exc:
+        print(f"bridge connection: {exc.strerror or exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def bridge_main() -> int:
+    """`--user-bridge`: serve `delve-helper-user@<user>.socket` (the listening socket is
+    file descriptor 3) until nobody has asked for BRIDGE_IDLE_S; the socket starts it again."""
+    if os.getuid() == 0:
+        print("the user side does not run as root", file=sys.stderr)
+        return 2
+    if os.environ.get("LISTEN_FDS") != "1" or os.environ.get("LISTEN_PID") != str(os.getpid()):
+        print("the user side is started by its socket unit", file=sys.stderr)
+        return 2
+    server = socket.socket(fileno=3)
+    server.settimeout(BRIDGE_IDLE_S)
+    while True:
+        try:
+            conn, _ = server.accept()
+        except TimeoutError:
+            if threading.active_count() == 1:
+                return 0
+            continue
+        threading.Thread(target=bridge_serve, args=(conn,), daemon=True).start()
+
+
 # --- systemd ------------------------------------------------------------------------
 
 
@@ -230,23 +441,20 @@ def _show(user: str, unit: str) -> dict[str, Any]:
     argv = [
         SYSTEMCTL,
         "--user",
-        "-M",
-        f"{user}@",
         "show",
         "--timestamp=unix",
         unit,
         "-p",
         ",".join(SHOW_PROPS),
     ]
-    p = RUN(argv, SHOW_TIMEOUT_S)
+    p = _as_user(user, argv, SHOW_TIMEOUT_S)
     if p.returncode != 0:
         raise HelperError("failed", _first_line(p.stderr) or f"systemctl exit {p.returncode}")
     return parse_show(p.stdout)
 
 
 def _control(user: str, unit: str, action: str) -> dict[str, Any]:
-    argv = [SYSTEMCTL, "--user", "-M", f"{user}@", action, unit]
-    p = RUN(argv, CONTROL_TIMEOUT_S)
+    p = _as_user(user, [SYSTEMCTL, "--user", action, unit], CONTROL_TIMEOUT_S)
     if p.returncode != 0:
         raise HelperError("failed", _first_line(p.stderr) or f"systemctl exit {p.returncode}")
     return _show(user, unit)
@@ -378,22 +586,7 @@ def parse_incidents(text: str) -> list[dict[str, Any]]:
 
 
 def agent_incidents(env: dict[str, str] | None = None) -> dict[str, Any]:
-    cfg = settings(env)
-    argv = [
-        SYSTEMD_RUN,
-        "--user",
-        "-M",
-        f"{cfg['agent_user']}@",
-        "--pipe",
-        "--wait",
-        "--quiet",
-        "--collect",
-        "--",
-        hermes_bin(env),
-        "cron",
-        "incidents",
-    ]
-    p = RUN(argv, AGENT_TIMEOUT_S)
+    p = _in_agent_manager(env, [hermes_bin(env), "cron", "incidents"])
     if p.returncode != 0:
         msg = _first_line(p.stderr) or _first_line(p.stdout) or f"exit {p.returncode}"
         raise HelperError("failed", f"hermes cron incidents: {msg}")
@@ -406,11 +599,19 @@ CRON_FIELDS = ("id", "name", "script", "no_agent", "enabled", "state", "next_run
                "last_run_at", "last_status", "failure_streak", "paused_at")
 
 
-def _in_agent_manager(env: dict[str, str] | None, argv: Sequence[str], wait: bool = True) -> list[str]:
-    cfg = settings(env)
-    head = [SYSTEMD_RUN, "--user", "-M", f"{cfg['agent_user']}@"]
+def _in_manager(
+    user: str, argv: Sequence[str], wait: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run a command as a transient unit of <user>'s manager; without `wait` only start it."""
+    head = [SYSTEMD_RUN, "--user"]
     head += ["--pipe", "--wait", "--quiet", "--collect", "--"] if wait else ["--quiet", "--collect", "--"]
-    return head + list(argv)
+    return _as_user(user, head + list(argv), AGENT_TIMEOUT_S)
+
+
+def _in_agent_manager(
+    env: dict[str, str] | None, argv: Sequence[str], wait: bool = True
+) -> subprocess.CompletedProcess[str]:
+    return _in_manager(settings(env)["agent_user"], argv, wait)
 
 
 def parse_cron_jobs(text: str) -> list[dict[str, Any]]:
@@ -441,7 +642,7 @@ def parse_cron_jobs(text: str) -> list[dict[str, Any]]:
 
 def agent_cron_list(env: dict[str, str] | None = None) -> dict[str, Any]:
     path = agent_hermes_home(env) + "/cron/jobs.json"
-    p = RUN(_in_agent_manager(env, ["/usr/bin/cat", "--", path]), AGENT_TIMEOUT_S)
+    p = _in_agent_manager(env, ["/usr/bin/cat", "--", path])
     if p.returncode != 0:
         msg = _first_line(p.stderr) or f"exit {p.returncode}"
         if "No such file" in msg:
@@ -457,8 +658,7 @@ def agent_cron_action(action: str, job_id: str, env: dict[str, str] | None = Non
     pages can take longer than the helper may run) and reports through its cards."""
     if not JOB_ID_RE.fullmatch(job_id):
         raise HelperError("bad_request", "invalid job id")
-    argv = _in_agent_manager(env, [hermes_bin(env), "cron", action, job_id], wait=action != "run")
-    p = RUN(argv, AGENT_TIMEOUT_S)
+    p = _in_agent_manager(env, [hermes_bin(env), "cron", action, job_id], wait=action != "run")
     if p.returncode != 0:
         msg = _first_line(p.stderr) or _first_line(p.stdout) or f"exit {p.returncode}"
         if "not found" in msg.lower():
@@ -628,10 +828,10 @@ def parse_presets(text: str) -> dict[str, Any]:
     return {"active": active, "models": models}
 
 
-def _in_llama_manager(env: dict[str, str] | None, argv: Sequence[str]) -> list[str]:
-    cfg = settings(env)
-    head = [SYSTEMD_RUN, "--user", "-M", f"{cfg['llama_user']}@"]
-    return head + ["--pipe", "--wait", "--quiet", "--collect", "--"] + list(argv)
+def _in_llama_manager(
+    env: dict[str, str] | None, argv: Sequence[str]
+) -> subprocess.CompletedProcess[str]:
+    return _in_manager(settings(env)["llama_user"], argv)
 
 
 def llama_models(env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -640,8 +840,7 @@ def llama_models(env: dict[str, str] | None = None) -> dict[str, Any]:
     scan = [PYTHON, "-I", SELF, "--presets", directory]
     if min_ctx != MIN_CTX:
         scan.append(str(min_ctx))
-    argv = _in_llama_manager(env, scan)
-    p = RUN(argv, AGENT_TIMEOUT_S)
+    p = _in_llama_manager(env, scan)
     if p.returncode != 0:
         raise HelperError("failed", f"presets: {_first_line(p.stderr) or f'exit {p.returncode}'}")
     if len(p.stdout) > PRESET_LIST_MAX:
@@ -662,7 +861,7 @@ def llama_select(name: str, env: dict[str, str] | None = None) -> dict[str, Any]
         raise HelperError("model_not_usable", f"preset {name}: {row['reason'] or 'not usable'}")
     if listing["active"] != name:
         link = f"{llama_preset_dir(env)}/{ACTIVE_LINK}"
-        p = RUN(_in_llama_manager(env, [LN, "-sfn", "--", name + PRESET_SUFFIX, link]), AGENT_TIMEOUT_S)
+        p = _in_llama_manager(env, [LN, "-sfn", "--", name + PRESET_SUFFIX, link])
         if p.returncode != 0:
             raise HelperError("failed", f"select: {_first_line(p.stderr) or f'exit {p.returncode}'}")
     return {"active": name, "previous": listing["active"], "model": row}
@@ -775,6 +974,8 @@ def presets_main(directory: str, min_ctx: str | None = None) -> int:
 def main() -> int:
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--presets":
         return presets_main(*sys.argv[2:])
+    if sys.argv[1:] == ["--user-bridge"]:
+        return bridge_main()
     started = time.monotonic()
     signal.signal(signal.SIGALRM, _timeout)
     signal.alarm(READ_TIMEOUT_S)

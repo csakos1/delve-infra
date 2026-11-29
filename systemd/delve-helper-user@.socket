@@ -1,0 +1,18 @@
+# The user side of the privileged helper (D-62): one socket per user whose systemd the
+# helper asks - the llama user (the operator) and the agent. Only root connects; the
+# helper is root without capabilities and owns both the directory and the socket.
+# Install: /etc/systemd/system/, then for each of the two users
+#          `systemctl enable --now delve-helper-user@<user>.socket`.
+[Unit]
+Description=Delve helper, the side of %i (socket)
+
+[Socket]
+ListenStream=/run/delve-helper-user/%i.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

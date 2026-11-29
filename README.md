@@ -167,6 +167,8 @@ systemd/
                             inbox.conf (attachment inbox), persona.conf (personal profile),
                             news.conf (the News feed list)
   delve-helper.socket, delve-helper@.service   socket-activated helper, one request each
+  delve-helper-user@.socket, delve-helper-user@.service   the helper's side in a user's
+                            own systemd (the operator, the agent), without a login session
   delve-desk.service        user unit for the desktop agent (graphical session)
   hermes-gateway.override.conf  drop-in for the Hermes-generated gateway unit
   reference/                the generated unit, for reference only (not edited)
@@ -248,7 +250,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
     `hermes.status`, `gpu.status`, `host.status`, `agent.incidents`) answers one JSON line
     per connection on `/run/delve-helper.sock`
     (group `delve`, 0660). `agent.incidents` runs `hermes cron incidents` in the agent's user
-    manager (`systemd-run --user -M agent@`, as `systemctl` reaches it), so `HERMES_BIN` in
+    manager (`systemd-run --user`), so `HERMES_BIN` in
     `/etc/delve/helper.env` has to name the agent's `hermes` (`command -v hermes` as `agent`):
     ```sh
     sudo install -D -m 0755 bin/delve-helper /usr/local/lib/delve/delve-helper
@@ -257,6 +259,20 @@ This is a record of a working setup, not a turnkey installer. Paths use
     sudo systemctl daemon-reload && sudo systemctl enable --now delve-helper.socket
     sudo delve helper gpu.status      # from delve-backend: connects as the delve user
     ```
+    The two user managers are asked through the helper's side in each of them (D-62): the
+    same file, started by a socket as that user, so that no login session is opened per
+    request (through the system manager, `--user -M <user>@`, every request is a PAM
+    session - with gnome-keyring one error line in the journal each, some 14 000 a day
+    here). Enable it for the llama user and the agent; without it the helper still works,
+    the old way:
+    ```sh
+    sudo install -m 0644 systemd/delve-helper-user@.socket systemd/delve-helper-user@.service /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now delve-helper-user@"$USER".socket delve-helper-user@agent.socket
+    sudo delve helper llama.status && sudo delve helper hermes.status
+    journalctl -u 'delve-helper@*' -S -1min --no-pager | grep -c 'using -M'   # 0
+    ```
+    A failure on that side is one line of `journalctl -u 'delve-helper-user@*'`.
     Each request is one `delve-helper@….service` instance; its journal line is
     `verb=… result=… ms=…` (`journalctl -u 'delve-helper@*' -n 20`). If a verb fails with
     `permission denied` / `Operation not permitted`, run the same request without the
@@ -392,7 +408,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | Test | Where | What it proves |
 |---|---|---|
 | `tests/test_agentcards.py` | CI + host | plugin tool: validation, event building, JSONL store (temp dir) |
-| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/` |
+| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it |
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |

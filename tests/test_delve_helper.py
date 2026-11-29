@@ -6,12 +6,18 @@ exact argv and answers from tests/fixtures/system/. Exit 0 = all OK.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 from collections.abc import Sequence
 
@@ -670,6 +676,161 @@ class Process(unittest.TestCase):
         out, _ = self.run_script(b'{"verb": "llama.status"}\n')
         self.assertEqual(out["error"], "failed")
         self.assertIn("LLAMA_USER", out["message"])
+
+
+class Bridge(Base):
+    """The user side (D-62): the request rules, the command run as that user, and the
+    helper's verbs through a real unix socket - with the `-M` route when it is not there."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._saved = (helper.USER_SOCKET_DIR, helper.BRIDGE_PROGRAMS, helper.BRIDGE_PEERS,
+                       helper.SYSTEMCTL, helper.SYSTEMD_RUN)
+        self.tmp = tempfile.mkdtemp(prefix="delve-bridge-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        # stands in for systemctl / systemd-run: says what it was given, or plays a sample
+        self.tool = os.path.join(self.tmp, "tool")
+        with open(self.tool, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/bin/sh\n"
+                'case "$2" in\n'
+                f'  show) cat "{FIX}/llama-show-running.txt" ;;\n'
+                "  slow) sleep 5 ;;\n"
+                "  fail) echo 'Failed to connect to bus' >&2; exit 1 ;;\n"
+                '  *) echo "$XDG_RUNTIME_DIR|$DBUS_SESSION_BUS_ADDRESS|$*" ;;\n'
+                "esac\n"
+            )
+        os.chmod(self.tool, 0o755)
+        helper.BRIDGE_PROGRAMS = (self.tool,)
+        helper.BRIDGE_PEERS = (os.getuid(),)
+
+    def tearDown(self) -> None:
+        (helper.USER_SOCKET_DIR, helper.BRIDGE_PROGRAMS, helper.BRIDGE_PEERS,
+         helper.SYSTEMCTL, helper.SYSTEMD_RUN) = self._saved
+        super().tearDown()
+
+    def request(self, argv: list, timeout: object = 5) -> bytes:
+        return json.dumps({"argv": argv, "timeout": timeout}).encode()
+
+    def serve(self, user: str) -> None:
+        """A user side for <user> in the temporary directory, as its socket unit would."""
+        helper.USER_SOCKET_DIR = os.path.join(self.tmp, "sockets")
+        os.makedirs(helper.USER_SOCKET_DIR, exist_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(os.path.join(helper.USER_SOCKET_DIR, user + ".sock"))
+        server.listen(8)
+        self.addCleanup(server.close)
+
+        def loop() -> None:
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                threading.Thread(target=helper.bridge_serve, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def test_request_rules(self) -> None:
+        argv, timeout = helper.bridge_request(self.request([self.tool, "--user", "show", "x"], 10))
+        self.assertEqual((argv, timeout), ([self.tool, "--user", "show", "x"], 10.0))
+        # after `--` the words are the command's own
+        helper.bridge_request(self.request([self.tool, "--user", "--pipe", "--", "/usr/bin/ln", "-M"]))
+        bad = [
+            b"not json",
+            b'["argv"]',
+            json.dumps({"argv": [self.tool, "--user", "show"]}).encode(),
+            json.dumps({"argv": [self.tool, "--user", "show"], "timeout": 5, "env": {}}).encode(),
+            self.request([self.tool, "--user"]),
+            self.request([self.tool, "show", "x"]),
+            self.request(["/usr/bin/sh", "--user", "-c", "id"]),
+            self.request([self.tool, "--user", "show", 5]),
+            self.request([self.tool, "--user", "show", ""]),
+            self.request([self.tool, "--user", "-M", "root@", "show"]),
+            self.request([self.tool, "--user", "-Mroot@", "show"]),
+            self.request([self.tool, "--user", "--machine=root@", "show"]),
+            self.request([self.tool, "--user", "-H", "host", "show"]),
+            self.request([self.tool, "--user", "--system", "show"]),
+            self.request([self.tool, "--user", "show"] + ["x"] * 62),
+            self.request([self.tool, "--user", "show", "x"], 0),
+            self.request([self.tool, "--user", "show", "x"], 41),
+            self.request([self.tool, "--user", "show", "x"], True),
+            self.request([self.tool, "--user", "show", "x"], "5"),
+            self.request([self.tool, "--user", "show", "x" * helper.BRIDGE_MAX_REQUEST]),
+        ]
+        for raw in bad:
+            with self.subTest(raw=raw[:60]):
+                with self.assertRaises(helper.HelperError) as ctx:
+                    helper.bridge_request(raw)
+                self.assertEqual(ctx.exception.code, "bad_request")
+                self.assertEqual(helper.bridge_answer(raw)["error"], "bad_request")
+
+    def test_answer_runs_in_that_users_manager(self) -> None:
+        out = helper.bridge_answer(self.request([self.tool, "--user", "status", "a b"]), uid=1234)
+        self.assertEqual(out, {
+            "rc": 0, "err": "",
+            "out": "/run/user/1234|unix:path=/run/user/1234/bus|--user status a b\n",
+        })
+        out = helper.bridge_answer(self.request([self.tool, "--user", "fail"]))
+        self.assertEqual((out["rc"], out["out"], out["err"]), (1, "", "Failed to connect to bus\n"))
+        out = helper.bridge_answer(self.request([self.tool, "--user", "slow"], 1))
+        self.assertEqual(out["error"], "timeout")
+        helper.BRIDGE_PROGRAMS = (os.path.join(self.tmp, "missing"),)
+        out = helper.bridge_answer(self.request([helper.BRIDGE_PROGRAMS[0], "--user", "show"]))
+        self.assertEqual(out["error"], "failed")
+
+    def test_verbs_go_through_the_socket(self) -> None:
+        helper.SYSTEMCTL = self.tool
+        self.serve("operator")
+        fake = self.use({})  # the system manager is not asked at all
+        r = self.ask('{"verb": "llama.status"}')
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["data"]["active_state"], r["data"]["main_pid"]), ("active", 1858856))
+        self.assertEqual(fake.calls, [])
+
+    def test_failure_and_timeout_through_the_socket(self) -> None:
+        helper.SYSTEMD_RUN = self.tool
+        self.serve("agent")
+        self.use({})
+        p = helper._as_user("agent", [self.tool, "--user", "fail"], 5)
+        self.assertEqual((p.returncode, p.stderr), (1, "Failed to connect to bus\n"))
+        with self.assertRaises(helper.HelperError) as ctx:
+            helper._as_user("agent", [self.tool, "--user", "slow"], 1)
+        self.assertEqual(ctx.exception.code, "timeout")
+        with self.assertRaises(helper.HelperError) as ctx:  # refused there, not run
+            helper._as_user("agent", [self.tool, "--user", "--system", "show"], 5)
+        self.assertEqual(ctx.exception.code, "failed")
+
+    def test_other_callers_are_refused(self) -> None:
+        self.serve("agent")
+        helper.BRIDGE_PEERS = (os.getuid() + 1,)
+        with self.assertRaises(helper.HelperError) as ctx:
+            helper._as_user("agent", [self.tool, "--user", "status"], 5)
+        self.assertIn("not for this caller", ctx.exception.message)
+
+    def test_without_the_socket_the_system_manager_is_asked(self) -> None:
+        # not installed at all, and installed with this user's side missing: both use -M
+        helper.BRIDGE_PROGRAMS = self._saved[1]
+        for directory in (os.path.join(self.tmp, "absent"), self.tmp):
+            helper.USER_SOCKET_DIR = directory
+            fake = self.use({show_argv("operator", "llama-server"): (0, fixture("llama-show-running.txt"), "")})
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertTrue(self.ask('{"verb": "llama.status"}')["ok"])
+            self.assertEqual(len(fake.calls), 1)
+            self.assertEqual("using -M" in log.getvalue(), directory == self.tmp)
+
+    def test_only_user_manager_commands(self) -> None:
+        self.use({})
+        for argv in (["/usr/bin/cat", "--user", "x"], [self.tool, "show", "x"], [self.tool]):
+            with self.assertRaises(helper.HelperError):
+                helper._as_user("agent", argv, 5)
+
+    def test_main_needs_its_socket_unit(self) -> None:
+        p = subprocess.run(
+            [sys.executable, "-I", os.path.join(ROOT, "bin", "delve-helper"), "--user-bridge"],
+            capture_output=True, timeout=20, env={"PATH": "/usr/bin:/bin"},
+        )
+        self.assertEqual((p.returncode, p.stdout), (2, b""))
 
 
 if __name__ == "__main__":

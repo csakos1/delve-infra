@@ -450,6 +450,20 @@ reporting. The backend still tells the phone only (the desktop app is where the 
 ran), never for a command ended with Ctrl+C or suspended with Ctrl+Z - the operator
 was at the keyboard.
 
+**D-62 The helper asks a user's systemd from inside that user, not through a login.**
+The helper reached the operator's and the agent's user managers as root through the
+system manager (`systemctl --user -M <user>@`). Since systemd 256 that is a transient
+unit with a PAM login session per call; with gnome-keyring in the login stack each one
+logs `gkr-pam: couldn't unlock the login keyring` at error priority - measured here:
+13 830 of the 13 842 error entries of a day, from the backend's status poll alone. Now
+each of the two users has a socket only root can connect to
+(`delve-helper-user@<user>.socket`), served by the helper's own file running as that
+user without a PAM session; it accepts `systemctl --user …` and `systemd-run --user …`
+and refuses every option that leaves the user's manager. The helper's verbs, their
+arguments and the backend's protocol are unchanged, and so is what root can do as those
+users - it could before. What is new is a small process per user while it is asked.
+Without the socket the helper falls back to the old route and says so in its log.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -467,6 +481,7 @@ was at the keyboard.
 | Hermes web toolset (`web_search`/`web_extract`) | deferred | needs an outside provider; `page_fetch` covers reading (D-40); search maybe later via `ddgs` with `web.keyless_fallback: false` |
 | Hermes agent-mode cron / `monitor` for watchers | rejected | model calls outside the backend queue on the single slot (D-38) |
 | Hermes `browser` toolset for watchers | rejected | made for the model to drive a page; watchers run without the model (D-38, D-46) |
+| Hiding the keyring line (a `LogLevelMax` drop-in for `run-*.service`, or editing the login PAM stack) | rejected | it would hide other units' errors or change the operator's logins; the calls themselves were the cause (D-62) |
 | Model-written CSS selectors | rejected | the 27B invents; candidates with real samples instead (D-44) |
 | Playwright `route()` as the URL guard | rejected | it does not see redirect targets; a proxy does (D-46) |
 | Terminal through the backend | rejected | the backend runs sandboxed as `delve`; it must not hold a shell of the operator (D-48) |
