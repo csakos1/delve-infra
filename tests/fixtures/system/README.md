@@ -45,3 +45,8 @@ means none, anything else is an error), the same as the agent user and as the op
 two real no-agent jobs; the W0 probe job is turned into a paused `watch:` job, and an
 invented agent-mode job (with a prompt and a long error) checks that `agent.cron.list` never
 returns the prompt and clips the error.
+
+`pacman.log` (C2, D-65): written by hand in the format of pacman 7 (`[time] [PACMAN|ALPM|
+ALPM-SCRIPTLET|PAMAC] text`) - an upgrade with a `.pacnew` warning and scriptlet output, a
+removal, a failed and an interrupted transaction, one without an end, and pamac's
+`synchronizing package lists` lines between them.

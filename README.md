@@ -291,6 +291,15 @@ This is a record of a working setup, not a turnkey installer. Paths use
     sudo delve helper units.status | head -40
     ```
 
+    **Package transactions (Delve C2, D-65):** `pacman.log <unix time>` gives the
+    transactions of `/var/log/pacman.log` that started after that time (`0`: all the
+    helper reads, the newest 200) - when, how each ended, the command, the packages with
+    their versions; a scriptlet's output is not passed on, and a transaction that is still
+    running comes with a later call. Nothing to configure; after installing the helper:
+    ```sh
+    sudo delve helper pacman.log "$(date -d '7 days ago' +%s)" | head -40
+    ```
+
     **SMART (D-64):** the helper has no capability to ask a disk, so `disk.status` shows
     what `bin/delve-smart` leaves in `/run/delve-smart/smart.json`: a oneshot unit with
     `CAP_SYS_ADMIN` and `CAP_SYS_RAWIO` only, a few minutes after boot and every six
@@ -437,7 +446,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | Test | Where | What it proves |
 |---|---|---|
 | `tests/test_agentcards.py` | CI + host | plugin tool: validation, event building, JSONL store (temp dir) |
-| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it; the machine's state (D-63): failed and watched units per scope, the journal's errors grouped, which unit's journal may be read, `disk.status` on a made-up `/proc` and `/sys` |
+| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it; the machine's state (D-63): failed and watched units per scope, the journal's errors grouped, which unit's journal may be read, `disk.status` on a made-up `/proc` and `/sys`; package transactions (D-65): `pacman.log` on a hand-written log, what is left out, the bounds of the answer |
 | `tests/test_delve_smart.py` | CI + host | SMART summary (D-64): the scan, an NVMe and an ATA document, a disk that cannot be opened, a sleeping disk keeping its last values, no serial number in the file |
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |

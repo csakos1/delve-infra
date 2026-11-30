@@ -11,12 +11,14 @@ through here, as fixed verbs:
     agent.cron.pause <job id>  agent.cron.resume <job id>  agent.cron.run <job id>
     llama.select <preset>
     units.status  journal.errors  disk.status  journal.tail <scope:unit>
+    pacman.log <unix time>
 
 Request:  one JSON line  {"verb": "<verb>"}                       (at most 1 KiB)
           or, for the verbs that take one, {"verb": "<verb>", "arg": "<job id or preset>"}
           (a Hermes job id: 6-32 lowercase hex characters; a preset name: a lowercase
           letter or digit, then up to 39 of a-z 0-9 . _ -; for journal.tail a scope -
-          system, operator or agent -, a colon and a full unit name)
+          system, operator or agent -, a colon and a full unit name; for pacman.log
+          the seconds since 1970 after which a transaction must have started)
 Response: one JSON line  {"ok": true, "verb": "<verb>", "data": {...}}
                      or  {"ok": false, "error": "<code>", "message": "<text>"}
 
@@ -46,6 +48,12 @@ disk.status reads the mounted file systems, btrfs' own counters and the block de
 /proc and /sys, and the SMART summary `delve-smart.service` leaves in /run/delve-smart
 (this helper has no capability to ask a disk itself, D-64).
 
+Package transactions (D-65), read-only: pacman.log reads the end of /var/log/pacman.log
+and gives the transactions that started after the given time - when, how they ended, the
+command pacman logged before them, the packages with their versions, and how many
+warnings and `.pacnew` files there were. Scriptlet output and the hooks' lines are not
+passed on. A transaction that is still running is left for the next call.
+
 The user managers (D-62): what this helper asks of the llama user's and the agent's
 systemd it sends to that user's side, `delve-helper-user@<user>.socket` - this same file
 started as `--user-bridge` with that user's uid, which runs `systemctl --user …` or
@@ -68,6 +76,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime
 from typing import Any
 
 MAX_REQUEST = 1024
@@ -103,6 +112,16 @@ TAIL_LINES = 50
 MESSAGE_MAX = 200
 TAIL_MESSAGE_MAX = 500
 SMART_MAX_BYTES = 256 * 1024
+PACMAN_LOG = "/var/log/pacman.log"  # replaced in tests
+PACMAN_MAX_BYTES = 8 * 1024 * 1024  # the end of the file; years of an ordinary machine
+PACMAN_MAX_TRANSACTIONS = 200  # the newest ones
+PACMAN_MAX_PACKAGES = 300  # named per transaction; the counts are always whole
+PACMAN_MAX_ROWS = 1500  # named in one answer, the newest transactions first
+PACMAN_RUNNING_S = 600  # an open transaction whose last line is younger is still running
+PACMAN_COMMAND_MAX = 200
+PACMAN_VERSION_MAX = 64
+SINCE_RE = re.compile(r"0|[1-9][0-9]{0,10}")
+NOW: Callable[[], float] = time.time  # replaced in tests
 _FULL_UNIT = (r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,118}"
               r"\.(?:service|socket|timer|mount|automount|path|target|scope|slice|swap)")
 FULL_UNIT_RE = re.compile(_FULL_UNIT)
@@ -1353,6 +1372,131 @@ def disk_status() -> dict[str, Any]:
     }
 
 
+# --- package transactions (D-65) -------------------------------------------------------
+
+PACMAN_ACTIONS = ("installed", "upgraded", "downgraded", "reinstalled", "removed")
+PACMAN_ENDS = {"transaction completed": "completed", "transaction failed": "failed",
+               "transaction interrupted": "interrupted"}
+_PAC_LINE = re.compile(r"\[(?P<ts>[0-9T:+ -]{16,24})\] \[(?P<who>[A-Z][A-Z-]{1,23})\] (?P<text>.*)")
+_PAC_PACKAGE = re.compile(
+    r"(?P<action>installed|upgraded|downgraded|reinstalled|removed) "
+    r"(?P<name>[A-Za-z0-9@._+-]{1,128}) \((?P<versions>[^()]{1,200})\)")
+_PAC_RUNNING = re.compile(r"Running '(?P<command>.*)'")
+
+
+def _pacman_time(text: str) -> int | None:
+    """`2026-11-29T10:12:01+0100`, or `2019-05-01 12:00` (before pacman 5.2: local time)."""
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M"):
+        try:
+            return int(datetime.strptime(text, fmt).timestamp())
+        except (ValueError, OverflowError, OSError):
+            continue
+    return None
+
+
+def parse_pacman_log(text: str) -> tuple[list[dict[str, Any]], int | None]:
+    """(the transactions in the file's order, the time of the last line that has one).
+
+    A transaction is what stands between `[ALPM] transaction started` and the line that
+    ends it; one that has no end is `unfinished`. Only libalpm's own lines are read
+    inside it - a scriptlet's output is free text and stays in the file."""
+    out: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    command: str | None = None
+    last: int | None = None
+    for line in text.splitlines():
+        m = _PAC_LINE.fullmatch(line)
+        if m is None:
+            continue
+        at = _pacman_time(m["ts"])
+        if at is None:
+            continue
+        last = at
+        who, body = m["who"], m["text"].strip()
+        if who == "PACMAN":
+            run = _PAC_RUNNING.fullmatch(body)
+            if run is not None and cur is None:
+                command = _one_line_text(run["command"], PACMAN_COMMAND_MAX) or None
+            continue
+        if who != "ALPM":
+            continue
+        if body == "transaction started":
+            if cur is not None:
+                out.append(cur)  # the one before never said how it ended
+            cur = {"started_at": at, "ended_at": None, "result": "unfinished",
+                   "command": command, **dict.fromkeys(PACMAN_ACTIONS, 0),
+                   "warnings": 0, "pacnew": 0, "packages": [], "packages_truncated": False}
+            command = None
+            continue
+        if cur is None:
+            continue
+        if body in PACMAN_ENDS:
+            cur["ended_at"], cur["result"] = at, PACMAN_ENDS[body]
+            out.append(cur)
+            cur = None
+            continue
+        if body.startswith("warning: "):
+            cur["warnings"] += 1
+            if " installed as " in body and body.endswith(".pacnew"):
+                cur["pacnew"] += 1
+            continue
+        pkg = _PAC_PACKAGE.fullmatch(body)
+        if pkg is None:
+            continue
+        cur[pkg["action"]] += 1
+        if len(cur["packages"]) >= PACMAN_MAX_PACKAGES:
+            cur["packages_truncated"] = True
+            continue
+        old, arrow, new = pkg["versions"].partition(" -> ")
+        if not arrow:
+            old, new = (old, "") if pkg["action"] == "removed" else ("", old)
+        cur["packages"].append({
+            "action": pkg["action"], "name": pkg["name"],
+            "old": _one_line_text(old, PACMAN_VERSION_MAX) or None,
+            "new": _one_line_text(new, PACMAN_VERSION_MAX) or None,
+        })
+    if cur is not None:
+        out.append(cur)
+    return out, last
+
+
+def _pacman_text() -> str:
+    try:
+        with open(PACMAN_LOG, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - PACMAN_MAX_BYTES)
+            f.seek(start)
+            raw = f.read(PACMAN_MAX_BYTES)
+    except OSError as exc:
+        raise HelperError("failed", f"pacman.log: {exc.strerror or type(exc).__name__}") from exc
+    if start:
+        raw = raw.partition(b"\n")[2]  # the first line is cut somewhere
+    return raw.decode("utf-8", "replace")
+
+
+def pacman_log(arg: str) -> dict[str, Any]:
+    """The transactions that started after `arg` (seconds since 1970), oldest first."""
+    if not SINCE_RE.fullmatch(arg):
+        raise HelperError("bad_request", "invalid time")
+    since = int(arg)
+    rows, last = parse_pacman_log(_pacman_text())
+    running = bool(
+        rows and rows[-1]["result"] == "unfinished"
+        and last is not None and NOW() - last < PACMAN_RUNNING_S
+    )
+    if running:
+        rows.pop()  # told when it is over: the next call still finds it after its start
+    rows = [r for r in rows if r["started_at"] > since]
+    truncated = len(rows) > PACMAN_MAX_TRANSACTIONS
+    rows = rows[-PACMAN_MAX_TRANSACTIONS:]
+    room = PACMAN_MAX_ROWS
+    for row in reversed(rows):
+        if len(row["packages"]) > room:
+            row["packages"], row["packages_truncated"] = row["packages"][:room], True
+        room -= len(row["packages"])
+    return {"since": since, "running": running, "truncated": truncated, "transactions": rows}
+
+
 # --- dispatch -----------------------------------------------------------------------
 
 
@@ -1379,6 +1523,8 @@ def handle(verb: str, env: dict[str, str] | None = None, arg: str | None = None)
         return journal_tail(arg or "", env)
     if verb == "disk.status":
         return disk_status()
+    if verb == "pacman.log":
+        return pacman_log(arg or "")
     cfg = settings(env)
     if verb == "llama.status":
         return _show(cfg["llama_user"], cfg["llama_unit"])
@@ -1409,6 +1555,7 @@ VERBS = (
     "journal.errors",
     "journal.tail",
     "disk.status",
+    "pacman.log",
 )
 ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run")
 # verb -> (what its one argument must look like, how the error names it)
@@ -1416,6 +1563,7 @@ ARG_RULES = {
     **{verb: (JOB_ID_RE, "job id") for verb in ARG_VERBS},
     "llama.select": (PRESET_RE, "preset"),
     "journal.tail": (TAIL_ARG_RE, "scope:unit"),
+    "pacman.log": (SINCE_RE, "unix time"),
 }
 
 

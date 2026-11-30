@@ -486,6 +486,23 @@ file the helper reads. The file carries no serial number. `smart_status.passed` 
 not the verdict - a disk here passes with 1208 reallocated and 376 pending sectors -, so
 the counters travel with it and the backend judges.
 
+**D-65 Package transactions are read from pacman's own log, by one more read-only verb.**
+`pacman.log <unix time>` reads the end of `/var/log/pacman.log` (world-readable, and
+readable in the helper's sandbox as it is) and gives the transactions that started after
+that time: start, end, how it ended, the command pacman logged before it, the packages
+with their versions, the number of warnings and of `.pacnew` files. Only libalpm's own
+lines are read - `transaction started` and the line that ends it, the five package
+actions, `warning:` -, so a scriptlet's or a hook's output, which is free text, never
+leaves the helper; the command line goes through the same masking as journal text. The
+argument is a number and nothing else: the file is fixed, there is no path to choose.
+The log is asked instead of pacman or the package database because it is the only place
+that has the history, and reading it takes no lock. A transaction that has not ended and
+whose last line is younger than ten minutes is left out and comes with a later call, so
+the backend never records a half-finished one; one that never ended (a power cut) is
+told as `unfinished`. The answer is bounded - the newest 200 transactions, 300 named
+packages each, 1500 in all, the counts always whole - to stay inside the one line the
+backend reads.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |

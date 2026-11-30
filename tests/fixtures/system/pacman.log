@@ -1,0 +1,33 @@
+[2026-11-20T08:00:01+0100] [PACMAN] Running 'pacman -Syu'
+[2026-11-20T08:00:01+0100] [PACMAN] synchronizing package lists
+[2026-11-20T08:00:04+0100] [PACMAN] starting full system upgrade
+[2026-11-20T08:00:30+0100] [ALPM] running '60-mkinitcpio-remove.hook'...
+[2026-11-20T08:00:31+0100] [ALPM] transaction started
+[2026-11-20T08:00:32+0100] [ALPM] upgraded linux (6.17.8.arch1-1 -> 6.17.9.arch1-1)
+[2026-11-20T08:00:33+0100] [ALPM] upgraded nvidia-open (580.105.08-3 -> 580.105.08-4)
+[2026-11-20T08:00:33+0100] [ALPM] warning: /etc/pacman.d/mirrorlist installed as /etc/pacman.d/mirrorlist.pacnew
+[2026-11-20T08:00:33+0100] [ALPM] upgraded pacman-mirrorlist (20260901-1 -> 20261101-1)
+[2026-11-20T08:00:34+0100] [ALPM] installed libfoo (1:2.0-1)
+[2026-11-20T08:00:34+0100] [ALPM-SCRIPTLET] ==> a scriptlet says anything it likes; none of it leaves
+[2026-11-20T08:00:34+0100] [ALPM] warning: directory permissions differ on /var/lib/foo/
+[2026-11-20T08:00:40+0100] [ALPM] transaction completed
+[2026-11-20T08:00:41+0100] [ALPM] running '30-systemd-update.hook'...
+[2026-11-20T08:00:45+0100] [ALPM] running '90-mkinitcpio-install.hook'...
+[2026-11-20T08:00:45+0100] [ALPM-SCRIPTLET] ==> Building image from preset: /etc/mkinitcpio.d/linux.preset: 'default'
+[2026-11-21T09:10:00+0100] [PAMAC] synchronizing package lists
+[2026-11-21T12:10:00+0100] [PAMAC] synchronizing package lists
+[2026-11-22T19:30:00+0100] [PACMAN] Running 'pacman -Rns opencode-bin'
+[2026-11-22T19:30:02+0100] [ALPM] transaction started
+[2026-11-22T19:30:02+0100] [ALPM] removed opencode-bin (2.2.7-1)
+[2026-11-22T19:30:03+0100] [ALPM] transaction completed
+[2026-11-23T10:00:00+0100] [PACMAN] Running 'pacman -S --config /etc/pacman.conf -- extra/smartmontools'
+[2026-11-23T10:00:01+0100] [ALPM] transaction started
+[2026-11-23T10:00:02+0100] [ALPM] transaction failed
+[2026-11-24T07:00:00+0100] [ALPM] transaction started
+[2026-11-24T07:00:01+0100] [ALPM] reinstalled smartmontools (7.5-1)
+[2026-11-24T07:00:01+0100] [ALPM] downgraded libbar (2.1-1 -> 2.0-3)
+[2026-11-24T07:00:02+0100] [ALPM] transaction interrupted
+this line is not a log line
+[2026-11-25T22:15:00+0100] [PACMAN] Running 'pacman -U /home/operator/.cache/yay/delve-thing/delve-thing-1.0-1-x86_64.pkg.tar.zst'
+[2026-11-25T22:15:01+0100] [ALPM] transaction started
+[2026-11-25T22:15:02+0100] [ALPM] installed delve-thing (1.0-1)

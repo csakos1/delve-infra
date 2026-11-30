@@ -20,6 +20,7 @@ import tempfile
 import threading
 import unittest
 from collections.abc import Sequence
+from datetime import UTC, datetime
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 FIX = os.path.join(ROOT, "tests", "fixtures", "system")
@@ -1180,6 +1181,162 @@ class Disks(Base):
         self.assertEqual([x["smart"] for x in d["disks"]], [None, None, None])
         self.put("smart.json", "{broken")
         self.assertIsNone(self.ask('{"verb": "disk.status"}')["data"]["smart_at"])
+
+
+def at(text: str) -> int:
+    return int(datetime.strptime(text, "%Y-%m-%dT%H:%M:%S%z").timestamp())
+
+
+class Pacman(Base):
+    """pacman.log (D-65): the transactions after a time, from libalpm's own lines only."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._saved = (helper.PACMAN_LOG, helper.NOW)
+        self.dir = tempfile.mkdtemp(prefix="delve-pacman-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        helper.PACMAN_LOG = os.path.join(self.dir, "pacman.log")
+        shutil.copy(os.path.join(FIX, "pacman.log"), helper.PACMAN_LOG)
+        self.now = at("2026-11-30T10:00:00+0100")
+        helper.NOW = lambda: self.now
+        self.use({})  # nothing is run
+
+    def tearDown(self) -> None:
+        helper.PACMAN_LOG, helper.NOW = self._saved
+        super().tearDown()
+
+    def log(self, since: int = 0) -> dict:
+        r = self.ask(json.dumps({"verb": "pacman.log", "arg": str(since)}))
+        self.assertTrue(r["ok"], r)
+        return r["data"]
+
+    def test_transactions(self) -> None:
+        d = self.log()
+        self.assertEqual((d["since"], d["running"], d["truncated"]), (0, False, False))
+        up, rm, failed, cut, open_ = d["transactions"]
+        self.assertEqual(
+            (up["started_at"], up["ended_at"], up["result"], up["command"]),
+            (at("2026-11-20T08:00:31+0100"), at("2026-11-20T08:00:40+0100"), "completed",
+             "pacman -Syu"))
+        self.assertEqual([up[k] for k in helper.PACMAN_ACTIONS], [1, 3, 0, 0, 0])
+        self.assertEqual((up["warnings"], up["pacnew"], up["packages_truncated"]), (2, 1, False))
+        self.assertEqual(up["packages"][0], {"action": "upgraded", "name": "linux",
+                                             "old": "6.17.8.arch1-1", "new": "6.17.9.arch1-1"})
+        self.assertEqual(up["packages"][3], {"action": "installed", "name": "libfoo",
+                                             "old": None, "new": "1:2.0-1"})
+        self.assertEqual((rm["command"], rm["removed"]), ("pacman -Rns opencode-bin", 1))
+        self.assertEqual(rm["packages"], [{"action": "removed", "name": "opencode-bin",
+                                           "old": "2.2.7-1", "new": None}])
+        self.assertEqual((failed["result"], failed["packages"]), ("failed", []))
+        self.assertEqual(failed["command"],
+                         "pacman -S --config /etc/pacman.conf -- extra/smartmontools")
+        # no `Running` line before it (pamac, or a library user): no command
+        self.assertEqual((cut["result"], cut["command"]), ("interrupted", None))
+        self.assertEqual((cut["reinstalled"], cut["downgraded"]), (1, 1))
+        self.assertEqual(cut["packages"][1], {"action": "downgraded", "name": "libbar",
+                                              "old": "2.1-1", "new": "2.0-3"})
+        # the last one never said how it ended, and its last line is days old
+        self.assertEqual((open_["result"], open_["ended_at"], open_["installed"]),
+                         ("unfinished", None, 1))
+
+    def test_nothing_of_a_scriptlet_or_a_hook_leaves(self) -> None:
+        text = json.dumps(self.log())
+        for word in ("anything it likes", "mkinitcpio", "Building image", "synchronizing", "hook"):
+            self.assertNotIn(word, text)
+
+    def test_since(self) -> None:
+        first = at("2026-11-20T08:00:31+0100")
+        self.assertEqual(len(self.log(first - 1)["transactions"]), 5)
+        d = self.log(first)  # after it: the transaction that started then is not told again
+        self.assertEqual([t["result"] for t in d["transactions"]],
+                         ["completed", "failed", "interrupted", "unfinished"])
+        self.assertEqual(self.log(self.now)["transactions"], [])
+
+    def test_a_running_transaction_waits_for_its_end(self) -> None:
+        self.now = at("2026-11-25T22:15:30+0100")
+        d = self.log()
+        self.assertTrue(d["running"])
+        self.assertEqual(len(d["transactions"]), 4)
+        with open(helper.PACMAN_LOG, "a", encoding="utf-8") as f:
+            f.write("[2026-11-25T22:15:40+0100] [ALPM] transaction completed\n")
+        d = self.log(d["transactions"][-1]["started_at"])
+        self.assertFalse(d["running"])
+        self.assertEqual([(t["result"], t["installed"]) for t in d["transactions"]],
+                         [("completed", 1)])
+
+    def test_a_start_without_an_end_before_it(self) -> None:
+        with open(helper.PACMAN_LOG, "a", encoding="utf-8") as f:
+            f.write("[2026-11-26T08:00:00+0100] [ALPM] transaction started\n"
+                    "[2026-11-26T08:00:01+0100] [ALPM] transaction completed\n")
+        results = [t["result"] for t in self.log()["transactions"]]
+        self.assertEqual(results[-2:], ["unfinished", "completed"])
+
+    def test_old_timestamps(self) -> None:
+        with open(helper.PACMAN_LOG, "w", encoding="utf-8") as f:
+            f.write("[2019-05-01 12:00] [ALPM] transaction started\n"
+                    "[2019-05-01 12:00] [ALPM] installed zsh (5.7.1-1)\n"
+                    "[2019-05-01 12:01] [ALPM] transaction completed\n")
+        (t,) = self.log()["transactions"]
+        self.assertEqual((t["ended_at"] - t["started_at"], t["installed"]), (60, 1))
+
+    def test_bounds(self) -> None:
+        lines = []
+        for n in range(helper.PACMAN_MAX_TRANSACTIONS + 5):
+            stamp = datetime.fromtimestamp(1_790_000_000 + n * 60, UTC).strftime("%Y-%m-%dT%H:%M:%S+0000")
+            lines.append(f"[{stamp}] [PACMAN] Running 'pacman -Syu {'x' * 400}'")
+            lines.append(f"[{stamp}] [ALPM] transaction started")
+            lines += [f"[{stamp}] [ALPM] upgraded some-quite-long-package-name-{i:04d} "
+                      f"(1:10.20.30.r1234.gabcdef0-1 -> 1:10.20.31.r1250.g0123456-1)"
+                      for i in range(helper.PACMAN_MAX_PACKAGES + 20 if n % 40 == 0 else 3)]
+            lines.append(f"[{stamp}] [ALPM] transaction completed")
+        with open(helper.PACMAN_LOG, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        r = self.ask('{"verb": "pacman.log", "arg": "0"}')
+        d = r["data"]
+        self.assertTrue(d["truncated"])
+        rows = d["transactions"]
+        self.assertEqual(len(rows), helper.PACMAN_MAX_TRANSACTIONS)
+        self.assertEqual(rows[-1]["started_at"], 1_790_000_000 + (helper.PACMAN_MAX_TRANSACTIONS + 4) * 60)
+        big = next(t for t in reversed(rows) if t["upgraded"] > 3)
+        self.assertEqual((big["upgraded"], len(big["packages"]), big["packages_truncated"]),
+                         (helper.PACMAN_MAX_PACKAGES + 20, helper.PACMAN_MAX_PACKAGES, True))
+        self.assertLessEqual(len(rows[-1]["command"]), helper.PACMAN_COMMAND_MAX)
+        named = sum(len(t["packages"]) for t in rows)
+        self.assertLessEqual(named, helper.PACMAN_MAX_ROWS)
+        # the oldest ones give their names up first; the counts stay whole
+        self.assertEqual((rows[0]["upgraded"], rows[0]["packages"], rows[0]["packages_truncated"]),
+                         (3, [], True))
+        self.assertEqual(len(rows[-1]["packages"]), 3)
+        # the backend reads one line of at most 512 KiB
+        self.assertLess(len(json.dumps(r, separators=(",", ":"))), 400 * 1024)
+
+    def test_only_the_end_of_a_long_file(self) -> None:
+        saved, helper.PACMAN_MAX_BYTES = helper.PACMAN_MAX_BYTES, 400
+        self.addCleanup(setattr, helper, "PACMAN_MAX_BYTES", saved)
+        d = self.log()
+        # the cut falls into a line: that line is dropped, what follows is read
+        self.assertEqual([t["result"] for t in d["transactions"]][-1], "unfinished")
+        self.assertLess(len(d["transactions"]), 5)
+
+    def test_no_log(self) -> None:
+        os.unlink(helper.PACMAN_LOG)
+        r = self.ask('{"verb": "pacman.log", "arg": "0"}')
+        self.assertEqual((r["ok"], r["error"]), (False, "failed"))
+        self.assertIn("pacman.log", r["message"])
+        self.assertNotIn(self.dir, r["message"])
+
+    def test_argument_rules(self) -> None:
+        for raw in ('{"verb": "pacman.log"}',
+                    '{"verb": "pacman.log", "arg": ""}',
+                    '{"verb": "pacman.log", "arg": "-1"}',
+                    '{"verb": "pacman.log", "arg": "01"}',
+                    '{"verb": "pacman.log", "arg": "1.5"}',
+                    '{"verb": "pacman.log", "arg": "123456789012"}',
+                    '{"verb": "pacman.log", "arg": "/var/log/pacman.log"}',
+                    '{"verb": "pacman.log", "arg": 5}',
+                    '{"verb": "pacman.log", "arg": "5", "file": "/etc/shadow"}'):
+            r = self.ask(raw)
+            self.assertEqual((r["ok"], r["error"]), (False, "bad_request"), raw)
 
 
 if __name__ == "__main__":

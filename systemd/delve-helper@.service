@@ -2,7 +2,7 @@
 # fixed verbs only (llama.status|start|stop, llama.models, hermes.status, gpu.status,
 # host.status, agent.incidents, agent.cron.list, units.status, journal.errors, disk.status;
 # agent.cron.pause|resume|run take one job id, llama.select one preset name, journal.tail
-# one watched or failed unit).
+# one watched or failed unit, pacman.log a time in seconds).
 # Install: bin/delve-helper -> /usr/local/lib/delve/delve-helper (root 0755),
 #          etc/delve/helper.env.example -> /etc/delve/helper.env (edit LLAMA_USER).
 # Not set on purpose: PrivateDevices (nvidia-smi needs /dev/nvidia*) and PrivateUsers
