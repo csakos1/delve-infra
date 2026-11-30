@@ -1,0 +1,212 @@
+#!/usr/bin/python3 -I
+"""SMART summary of every disk, for the privileged helper to read (D-64).
+
+Run by `delve-smart.service` (a timer starts it): asks `smartctl --scan` which disks there
+are, reads each with `smartctl -j -a -n standby` and writes the few values the Delve
+backend shows to one file, /run/delve-smart/smart.json (0644):
+
+    {"checked_at": <unix>, "devices": [{"name": "nvme0", "type": "nvme", …}, …]}
+
+Serial numbers and WWNs are not written. A disk asleep (`-n standby` leaves it asleep)
+keeps the values of its last reading, marked `standby`; a disk that cannot be opened is
+listed with `error`. Asking a disk needs CAP_SYS_ADMIN (NVMe) and CAP_SYS_RAWIO (ATA):
+this unit has those two and nothing else, the helper has none.
+
+Only the standard library is used; no shell is involved. `--stdout` prints instead of
+writing the file.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+SMARTCTL = "/usr/bin/smartctl"
+OUT_FILE = "/run/delve-smart/smart.json"
+SCAN_TIMEOUT_S = 30
+READ_TIMEOUT_S = 40
+MAX_DEVICES = 32
+DEVICE_RE = re.compile(r"/dev/[A-Za-z0-9_-]{1,40}")
+CHILD_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+
+# ATA attribute id -> our name (the raw value is the count)
+ATA_COUNTS = {
+    5: "reallocated",
+    187: "reported_uncorrectable",
+    197: "pending",
+    198: "offline_uncorrectable",
+    199: "crc_errors",
+}
+
+Runner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+
+
+def _run(argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=CHILD_ENV,
+        check=False,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+RUN: Runner = _run  # replaced in tests
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _text(value: Any, limit: int = 120) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return " ".join(value.split())[:limit]
+
+
+def scan(text: str) -> list[str]:
+    """`smartctl --scan -j` -> device paths."""
+    try:
+        devices = _dict(json.loads(text)).get("devices")
+    except ValueError:
+        return []
+    out = []
+    for dev in devices if isinstance(devices, list) else []:
+        name = _dict(dev).get("name")
+        if isinstance(name, str) and DEVICE_RE.fullmatch(name) and name not in out:
+            out.append(name)
+    return out[:MAX_DEVICES]
+
+
+def summarize(device: str, text: str, now: int) -> dict[str, Any]:
+    """One `smartctl -j -a` document -> the values we keep."""
+    row: dict[str, Any] = {"name": os.path.basename(device), "checked_at": now, "standby": False}
+    try:
+        doc = _dict(json.loads(text))
+    except ValueError:
+        doc = {}
+    ctl = _dict(doc.get("smartctl"))
+    messages = [_text(_dict(m).get("string"), 200) for m in ctl.get("messages") or []
+                if _dict(m).get("severity") == "error"]
+    dev = _dict(doc.get("device"))
+    health = _dict(doc.get("nvme_smart_health_information_log"))
+    table = _dict(doc.get("ata_smart_attributes")).get("table")
+    row["type"] = _text(dev.get("type"), 16)
+    row["exit_status"] = _number(ctl.get("exit_status"))
+    row["passed"] = _dict(doc.get("smart_status")).get("passed")
+    if not isinstance(row["passed"], bool):
+        row["passed"] = None
+    read = bool(health) or isinstance(table, list) or row["passed"] is not None
+    row["error"] = None if read else (next((m for m in messages if m), None) or "no SMART data")
+    row["model"] = _text(doc.get("model_name"))
+    row["firmware"] = _text(doc.get("firmware_version"), 40)
+    row["capacity_bytes"] = _number(_dict(doc.get("user_capacity")).get("bytes")) \
+        or _number(doc.get("nvme_total_capacity"))
+    row["rotation_rpm"] = _number(doc.get("rotation_rate"))
+    row["temp_c"] = _number(_dict(doc.get("temperature")).get("current"))
+    row["power_on_hours"] = _number(_dict(doc.get("power_on_time")).get("hours"))
+    row["power_cycles"] = _number(doc.get("power_cycle_count"))
+    used = _number(_dict(doc.get("endurance_used")).get("current_percent"))
+    row["percent_used"] = used if used is not None else _number(health.get("percentage_used"))
+    row["spare_pct"] = _number(health.get("available_spare"))
+    row["spare_threshold_pct"] = _number(health.get("available_spare_threshold"))
+    row["critical_warning"] = _number(health.get("critical_warning"))
+    row["media_errors"] = _number(health.get("media_errors"))
+    row["error_log_entries"] = _number(health.get("num_err_log_entries"))
+    row["unsafe_shutdowns"] = _number(health.get("unsafe_shutdowns"))
+    for name in ATA_COUNTS.values():
+        row[name] = None
+    for attr in table if isinstance(table, list) else []:
+        attr = _dict(attr)
+        name = ATA_COUNTS.get(attr.get("id")) if isinstance(attr.get("id"), int) else None
+        if name:
+            row[name] = _number(_dict(attr.get("raw")).get("value"))
+    return row
+
+
+_ASLEEP_RE = re.compile(r"Device is in [A-Z_]+ mode")
+
+
+def asleep(text: str, code: int) -> bool:
+    """`-n standby` on a sleeping disk: exit 2 and smartctl's line that says so. (The word
+    alone is not it: the JSON document repeats the command line, `-n standby` included.)"""
+    return code == 2 and _ASLEEP_RE.search(text) is not None
+
+
+def collect(previous: dict[str, Any] | None = None, now: int | None = None) -> dict[str, Any]:
+    now = int(time.time()) if now is None else now
+    old = {d.get("name"): d for d in _dict(previous).get("devices") or [] if isinstance(d, dict)}
+    p = RUN([SMARTCTL, "--scan", "-j"], SCAN_TIMEOUT_S)
+    rows = []
+    for device in scan(p.stdout):
+        name = os.path.basename(device)
+        try:
+            r = RUN([SMARTCTL, "-j", "-a", "-n", "standby", device], READ_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            rows.append({"name": name, "checked_at": now, "standby": False,
+                         "error": f"smartctl did not finish in {READ_TIMEOUT_S} s"})
+            continue
+        if asleep(r.stdout + r.stderr, r.returncode):
+            kept = dict(old[name]) if name in old else {"name": name, "checked_at": None, "error": None}
+            kept["standby"] = True
+            rows.append(kept)
+            continue
+        rows.append(summarize(device, r.stdout, now))
+    return {"checked_at": now, "devices": rows}
+
+
+def load(path: str) -> dict[str, Any] | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return _dict(json.loads(f.read(1024 * 1024)))
+    except (OSError, ValueError):
+        return None
+
+
+def write(path: str, data: dict[str, Any]) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def main(argv: Sequence[str]) -> int:
+    if list(argv) not in ([], ["--stdout"]):
+        print("usage: delve-smart [--stdout]", file=sys.stderr)
+        return 2
+    try:
+        data = collect(load(OUT_FILE))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"smartctl: {exc}", file=sys.stderr)
+        return 1
+    if argv:
+        json.dump(data, sys.stdout, indent=1)
+        sys.stdout.write("\n")
+    else:
+        write(OUT_FILE, data)
+    failed = sum(1 for d in data["devices"] if d.get("error"))
+    asleep_n = sum(1 for d in data["devices"] if d.get("standby"))
+    print(f"devices={len(data['devices'])} unreadable={failed} standby={asleep_n}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

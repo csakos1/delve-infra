@@ -833,5 +833,354 @@ class Bridge(Base):
         self.assertEqual((p.returncode, p.stdout), (2, b""))
 
 
+WATCH_ENV = {
+    **ENV,
+    "WATCH_UNITS": "delve-backend.service delve-helper.socket gone.service",
+    "WATCH_UNITS_OPERATOR": "llama-server.service",
+}
+FAILED = ("list-units", "--failed", "--output=json", "--no-pager")
+SHOW_MANY = ("show", "--timestamp=unix", "-p",
+             "Id,LoadState,ActiveState,SubState,Result,ActiveEnterTimestamp,"
+             "InactiveEnterTimestamp,NRestarts")
+FAILTEST = json.dumps([{"unit": "delve-c1-failtest.service", "load": "loaded", "active": "failed",
+                        "sub": "failed", "description": "[systemd-run] /usr/bin/false"}])
+SHOW_SYSTEM = (
+    "Id=delve-backend.service\nLoadState=loaded\nActiveState=active\nSubState=running\n"
+    "Result=success\nActiveEnterTimestamp=@1795819072\nInactiveEnterTimestamp=\nNRestarts=0\n"
+    "\n"
+    "Id=delve-helper.socket\nLoadState=loaded\nActiveState=active\nSubState=listening\n"
+    "Result=success\nActiveEnterTimestamp=@1795504805\nInactiveEnterTimestamp=\n"
+)
+SHOW_LLAMA = (
+    "Id=llama-server.service\nLoadState=loaded\nActiveState=failed\nSubState=failed\n"
+    "Result=exit-code\nActiveEnterTimestamp=@1795952960\nInactiveEnterTimestamp=@1795990180\n"
+    "NRestarts=3\n"
+)
+
+
+def sysctl(*args: str) -> tuple[str, ...]:
+    return ("/usr/bin/systemctl", *args)
+
+
+def userctl(user: str, *args: str) -> tuple[str, ...]:
+    return ("/usr/bin/systemctl", "--user", "-M", f"{user}@", *args)
+
+
+def journal_argv(*match: str) -> tuple[str, ...]:
+    return ("/usr/bin/journalctl", *match, "-o", "json", "--no-pager")
+
+
+ERRORS_ARGV = journal_argv(
+    "-p", "err", "-S", "-24h", "-n", "20000",
+    "--output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,SYSLOG_IDENTIFIER,"
+    "_TRANSPORT,_UID,_COMM,UNIT,USER_UNIT",
+)
+
+
+def entry(sec: int, message: object, priority: str = "3", **fields: str) -> str:
+    return json.dumps({"__REALTIME_TIMESTAMP": str(sec * 1_000_000), "PRIORITY": priority,
+                       "MESSAGE": message, **fields})
+
+
+class Machine(Base):
+    """units.status, journal.errors, journal.tail (D-63): exact commands, the grouping, and
+    which unit's journal may be read."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._saved = (helper.UID_OF, helper.USER_SOCKET_DIR)
+        helper.UID_OF = {"operator": 1000, "agent": 1001}.get
+        helper.USER_SOCKET_DIR = "/nonexistent/delve-helper-user"  # the -M route: exact argv
+
+    def tearDown(self) -> None:
+        helper.UID_OF, helper.USER_SOCKET_DIR = self._saved
+        super().tearDown()
+
+    def ask_watch(self, raw: str) -> dict:
+        out, _verb = helper.respond(raw.encode(), WATCH_ENV)
+        return json.loads(json.dumps(out))
+
+    def test_units_status(self) -> None:
+        names = ("delve-backend.service", "delve-helper.socket", "gone.service")
+        fake = self.use({
+            sysctl(*FAILED): (0, FAILTEST, ""),
+            sysctl(*SHOW_MANY, *names): (0, SHOW_SYSTEM, ""),
+            userctl("operator", *FAILED): (0, "[]\n", ""),
+            userctl("operator", *SHOW_MANY, "llama-server.service"): (0, SHOW_LLAMA, ""),
+            userctl("agent", *FAILED): (1, "", "Failed to connect to bus: No such file or directory\n"),
+        })
+        r = self.ask_watch('{"verb": "units.status"}')
+        self.assertTrue(r["ok"], r)
+        system, operator, agent = r["data"]["scopes"]
+        self.assertEqual(system["failed"], [{"unit": "delve-c1-failtest.service", "sub": "failed",
+                                             "description": "[systemd-run] /usr/bin/false"}])
+        self.assertEqual([w["unit"] for w in system["watched"]], list(names))
+        self.assertEqual(system["watched"][0], {
+            "unit": "delve-backend.service", "load": "loaded", "active": "active",
+            "sub": "running", "result": "success", "active_since": 1795819072,
+            "inactive_since": None, "restarts": 0,
+        })
+        self.assertEqual((system["watched"][1]["sub"], system["watched"][1]["restarts"]), ("listening", None))
+        self.assertEqual((system["watched"][2]["load"], system["watched"][2]["active"]), ("unknown", None))
+        self.assertEqual((operator["error"], operator["failed"]), (None, []))
+        self.assertEqual((operator["watched"][0]["active"], operator["watched"][0]["restarts"]), ("failed", 3))
+        # the agent's manager does not answer: said for that scope, the rest still stands
+        self.assertEqual((agent["scope"], agent["failed"], agent["watched"]), ("agent", [], []))
+        self.assertIn("Failed to connect to bus", agent["error"])
+        self.assertEqual({t for _, t in fake.calls}, {helper.LIST_TIMEOUT_S})
+
+    def test_units_status_without_a_watch_list(self) -> None:
+        fake = self.use({
+            sysctl(*FAILED): (0, "", ""),
+            userctl("operator", *FAILED): (0, "[]", ""),
+            userctl("agent", *FAILED): (0, "[]", ""),
+        })
+        r = self.ask('{"verb": "units.status"}')
+        self.assertEqual([(s["failed"], s["watched"], s["error"]) for s in r["data"]["scopes"]],
+                         [([], [], None)] * 3)
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_watch_list_rules(self) -> None:
+        self.use({})
+        for value in ("delve-backend", "a.service;b.service", "x.service " * 25, "../x.service"):
+            with self.subTest(value=value[:30]):
+                out, _ = helper.respond(b'{"verb": "units.status"}', {**ENV, "WATCH_UNITS": value})
+                self.assertEqual(out["error"], "failed")
+                self.assertIn("WATCH_UNITS", out["message"])
+
+    def test_journal_errors(self) -> None:
+        lines = [
+            entry(100, "gkr-pam: couldn't unlock the login keyring.", _UID="0",
+                  _SYSTEMD_UNIT="run-p412696-i12994308.service", SYSLOG_IDENTIFIER="systemd-stdio-bridge"),
+            entry(160, "gkr-pam: couldn't unlock the login keyring.", _UID="0",
+                  _SYSTEMD_UNIT="run-p3059225-i11450239.service", SYSLOG_IDENTIFIER="systemd-stdio-bridge"),
+            entry(150, "src/profile.c:ext_io_disconnected() Unable to get io data", _UID="0",
+                  _SYSTEMD_UNIT="bluetooth.service", SYSLOG_IDENTIFIER="bluetoothd"),
+            entry(140, "older line", _UID="0", _SYSTEMD_UNIT="bluetooth.service"),
+            entry(130, "agent : command not allowed ; COMMAND=/usr/bin/docker ps", _UID="1001",
+                  _SYSTEMD_UNIT="user@1001.service", _SYSTEMD_USER_UNIT="hermes-gateway.service"),
+            entry(120, "Failed to start foo.service - Foo.", _UID="0", UNIT="foo.service",
+                  _SYSTEMD_UNIT="init.scope", SYSLOG_IDENTIFIER="systemd"),
+            entry(110, [104, 105, 255], "2", _TRANSPORT="kernel", SYSLOG_IDENTIFIER="kernel"),
+            entry(105, "x", _UID="1234", _SYSTEMD_USER_UNIT="app.service"),
+            entry(104, "key " + "A1b2" * 12 + " refused " + "y " * 200, _UID="0", _SYSTEMD_UNIT="api.service"),
+            "not json",
+        ]
+        fake = self.use({ERRORS_ARGV: (0, "\n".join(lines) + "\n", "")})
+        d = self.ask('{"verb": "journal.errors"}')["data"]
+        self.assertEqual((d["hours"], d["entries"], d["truncated"], d["sources"]), (24, 9, False, 7))
+        by = {(g["scope"], g["source"]): g for g in d["groups"]}
+        # every transient unit is its own unit: grouped by the program instead
+        self.assertEqual(by["system", "systemd-stdio-bridge"]["count"], 2)
+        self.assertEqual(by["system", "systemd-stdio-bridge"]["last_at"], 160)
+        self.assertEqual(by["system", "bluetooth.service"]["count"], 2)
+        self.assertTrue(by["system", "bluetooth.service"]["last_message"].startswith("src/profile.c"))
+        self.assertEqual(by["agent", "hermes-gateway.service"]["count"], 1)
+        self.assertEqual(by["system", "foo.service"]["last_message"], "Failed to start foo.service - Foo.")
+        self.assertEqual((by["system", "kernel"]["priority"], by["system", "kernel"]["last_message"]),
+                         (2, "hi�"))
+        self.assertIn(("uid 1234", "app.service"), by)
+        masked = by["system", "api.service"]["last_message"]
+        self.assertTrue(masked.startswith("key […] refused y y"), masked)
+        self.assertEqual(len(masked), helper.MESSAGE_MAX)
+        self.assertEqual([g["source"] for g in d["groups"]][:2], ["systemd-stdio-bridge", "bluetooth.service"])
+        self.assertEqual(fake.calls[0][1], helper.JOURNAL_TIMEOUT_S)
+
+    def test_journal_errors_none_and_failure(self) -> None:
+        self.use({ERRORS_ARGV: (0, "", "")})
+        d = self.ask('{"verb": "journal.errors"}')["data"]
+        self.assertEqual((d["entries"], d["groups"]), (0, []))
+        self.use({ERRORS_ARGV: (1, "", "No journal files were opened due to insufficient permissions.\n")})
+        r = self.ask('{"verb": "journal.errors"}')
+        self.assertEqual(r["error"], "failed")
+        self.assertIn("insufficient permissions", r["message"])
+
+    def test_journal_tail_of_a_watched_unit(self) -> None:
+        tail = journal_argv("-u", "delve-backend.service", "-n", "50", "--output-fields=MESSAGE,PRIORITY")
+        fake = self.use({tail: (0, entry(10, '{"msg": "startup"}', "6") + "\n" + entry(11, "x " * 400, "4") + "\n", "")})
+        r = self.ask_watch('{"verb": "journal.tail", "arg": "system:delve-backend.service"}')
+        self.assertTrue(r["ok"], r)
+        self.assertEqual((r["data"]["scope"], r["data"]["unit"]), ("system", "delve-backend.service"))
+        self.assertEqual(r["data"]["lines"][0], {"at": 10, "priority": 6, "message": '{"msg": "startup"}'})
+        self.assertEqual(len(r["data"]["lines"][1]["message"]), helper.TAIL_MESSAGE_MAX)
+        self.assertEqual(len(fake.calls), 1)  # watched: the failed list is not even asked
+
+    def test_journal_tail_of_a_users_unit(self) -> None:
+        tail = journal_argv("_SYSTEMD_USER_UNIT=llama-server.service", "_UID=1000", "-n", "50",
+                            "--output-fields=MESSAGE,PRIORITY")
+        self.use({tail: (0, entry(5, "model loaded", "6") + "\n", "")})
+        r = self.ask_watch('{"verb": "journal.tail", "arg": "operator:llama-server.service"}')
+        self.assertEqual(r["data"]["lines"], [{"at": 5, "priority": 6, "message": "model loaded"}])
+
+    def test_journal_tail_only_watched_or_failed(self) -> None:
+        tail = journal_argv("-u", "delve-c1-failtest.service", "-n", "50", "--output-fields=MESSAGE,PRIORITY")
+        fake = self.use({sysctl(*FAILED): (0, FAILTEST, ""), tail: (0, "", "")})
+        r = self.ask_watch('{"verb": "journal.tail", "arg": "system:delve-c1-failtest.service"}')
+        self.assertEqual(r["data"]["lines"], [])
+        r = self.ask_watch('{"verb": "journal.tail", "arg": "system:sshd.service"}')
+        self.assertEqual(r["error"], "unit_not_found")
+        self.assertEqual([c[0][1] for c in fake.calls], ["list-units", "-u", "list-units"])
+        # a unit watched in one scope is not readable in another
+        self.use({userctl("agent", *FAILED): (0, "[]", "")})
+        r = self.ask_watch('{"verb": "journal.tail", "arg": "agent:llama-server.service"}')
+        self.assertEqual(r["error"], "unit_not_found")
+
+    def test_journal_tail_argument_rules(self) -> None:
+        fake = self.use({})
+        for raw in ('{"verb": "journal.tail"}',
+                    '{"verb": "journal.tail", "arg": "delve-backend.service"}',
+                    '{"verb": "journal.tail", "arg": "root:delve-backend.service"}',
+                    '{"verb": "journal.tail", "arg": "system:a b"}',
+                    '{"verb": "journal.tail", "arg": "system:-u"}' + " " * 0,
+                    '{"verb": "journal.tail", "arg": "system:x/../y"}',
+                    '{"verb": "journal.tail", "arg": "system:_UID=0 x"}',
+                    '{"verb": "units.status", "arg": "system:x.service"}',
+                    '{"verb": "disk.status", "arg": "x"}'):
+            with self.subTest(raw=raw):
+                r = self.ask_watch(raw)
+                self.assertIn(r["error"], ("bad_request", "unit_not_found"), r)
+        self.assertEqual([c[0][1] for c in fake.calls], [])
+
+
+class Disks(Base):
+    """disk.status on a made-up /proc and /sys shaped like the host's (C1 fixture)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._saved = (helper.PROC, helper.SYS, helper.SMART_FILE, helper.STATVFS)
+        self.tmp = tempfile.mkdtemp(prefix="delve-disks-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        helper.PROC = os.path.join(self.tmp, "proc")
+        helper.SYS = os.path.join(self.tmp, "sys")
+        helper.SMART_FILE = os.path.join(self.tmp, "smart.json")
+        self.put("proc/self/mounts", "\n".join([
+            "proc /proc proc rw 0 0",
+            "/dev/nvme2n1p2 / btrfs rw,subvol=/@ 0 0",
+            "/dev/nvme2n1p2 /home btrfs rw,subvol=/@home 0 0",
+            "/dev/nvme2n1p2 /var/tmp btrfs rw 0 0",
+            "/dev/nvme2n1p2 /root btrfs ro 0 0",
+            "/dev/nvme2n1p1 /boot vfat rw 0 0",
+            "/dev/zram1 /mnt/zram1 ext2 rw 0 0",
+            "/dev/sdb5 /mnt/Játék\\040lemez ntfs3 rw 0 0",
+            "tmpfs /run tmpfs rw 0 0",
+        ]) + "\n")
+        uuid = "a743a5cb-5515-46a6-b698-6c457617fed2"
+        fs = f"sys/fs/btrfs/{uuid}"
+        self.put(f"{fs}/label", "\n")
+        self.put(f"{fs}/devices/nvme2n1p2/size", "1951425928\n")
+        for kind, used, total, disk in (("data", 925107171328, 986227343360, 986227343360),
+                                        ("metadata", 3967729664, 5368709120, 10737418240),
+                                        ("system", 131072, 8388608, 16777216)):
+            self.put(f"{fs}/allocation/{kind}/bytes_used", f"{used}\n")
+            self.put(f"{fs}/allocation/{kind}/total_bytes", f"{total}\n")
+            self.put(f"{fs}/allocation/{kind}/disk_total", f"{disk}\n")
+        self.put(f"{fs}/devinfo/1/error_stats",
+                 "write_errs 0\nread_errs 2\nflush_errs 0\ncorruption_errs 1\ngeneration_errs 0\n")
+        self.put("sys/fs/btrfs/features/x", "1\n")
+        # two NVMe disks (one the kernel gave up on), a SATA disk, things that are not disks
+        for ctrl, ns, sectors, state, temp in (("nvme2", "nvme2n1", 1953525168, "live", "44850"),
+                                               ("nvme1", "nvme1n1", 0, "dead", None)):
+            self.put(f"sys/devices/pci/{ctrl}/model", "KINGSTON SNV3S1000G                     \n")
+            self.put(f"sys/devices/pci/{ctrl}/state", state + "\n")
+            if temp:
+                self.put(f"sys/devices/pci/{ctrl}/hwmon1/temp1_input", temp + "\n")
+            self.put(f"sys/devices/pci/{ctrl}/{ns}/size", f"{sectors}\n")
+            self.put(f"sys/devices/pci/{ctrl}/{ns}/queue/rotational", "0\n")
+            self.put(f"sys/devices/pci/{ctrl}/{ns}/{ns}p1/size", "1\n")
+            self.put(f"sys/devices/pci/{ctrl}/{ns}/{ns}p2/size", "1\n")
+            os.symlink(os.path.join(helper.SYS, f"devices/pci/{ctrl}"),
+                       os.path.join(helper.SYS, f"devices/pci/{ctrl}/{ns}/device"))
+            self.link(f"sys/block/{ns}", f"devices/pci/{ctrl}/{ns}")
+        self.put("sys/devices/pci/ata1/host0/target/0:0:0:0/model", "ST4000VN006-3CW1\n")
+        self.put("sys/devices/pci/ata1/host0/target/0:0:0:0/block/sda/size", "7814037168\n")
+        self.put("sys/devices/pci/ata1/host0/target/0:0:0:0/block/sda/queue/rotational", "1\n")
+        self.put("sys/devices/pci/ata1/host0/target/0:0:0:0/block/sda/sda1/size", "1\n")
+        os.symlink(os.path.join(helper.SYS, "devices/pci/ata1/host0/target/0:0:0:0"),
+                   os.path.join(helper.SYS, "devices/pci/ata1/host0/target/0:0:0:0/block/sda/device"))
+        self.link("sys/block/sda", "devices/pci/ata1/host0/target/0:0:0:0/block/sda")
+        for name in ("zram0", "loop0", "sr0", "md127", "dm-0"):
+            self.put(f"sys/block/{name}/size", "8\n")
+
+        def statvfs(path: str) -> os.statvfs_result:
+            if path == "/":
+                return os.statvfs_result((4096, 4096, 243928241, 16003000, 15447000, 0, 0, 0, 0, 255))
+            if path == "/boot":
+                return os.statvfs_result((4096, 4096, 268000, 204000, 204000, 0, 0, 0, 0, 255))
+            raise PermissionError(13, "Permission denied")
+
+        helper.STATVFS = statvfs
+
+    def tearDown(self) -> None:
+        helper.PROC, helper.SYS, helper.SMART_FILE, helper.STATVFS = self._saved
+        super().tearDown()
+
+    def put(self, rel: str, text: str) -> None:
+        path = os.path.join(self.tmp, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def link(self, rel: str, target: str) -> None:
+        path = os.path.join(self.tmp, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(os.path.join(helper.SYS, target), path)
+
+    def test_disk_status(self) -> None:
+        self.put("smart.json", json.dumps({"checked_at": 1795990000, "devices": [
+            {"name": "nvme2", "type": "nvme", "passed": True, "percent_used": 1, "temp_c": 45,
+             "media_errors": 0, "serial_number": "must not pass", "checked_at": 1795990000},
+            {"name": "sda", "type": "sat", "passed": True, "reallocated": 1208, "pending": 376,
+             "exit_status": 192, "model": {"not": "a string"}},
+            {"name": "nvme1", "error": "Smartctl open device: /dev/nvme1 failed: Resource temporarily unavailable"},
+            "junk",
+        ]}))
+        fake = self.use({})
+        r = self.ask('{"verb": "disk.status"}')
+        self.assertTrue(r["ok"], r)
+        d = r["data"]
+        self.assertEqual(fake.calls, [])  # files only
+        self.assertEqual(d["smart_at"], 1795990000)
+
+        root, boot, other = d["filesystems"]
+        self.assertEqual((root["mount"], root["source"], root["fstype"]), ("/", "/dev/nvme2n1p2", "btrfs"))
+        self.assertEqual(root["mounts"], ["/", "/home"])  # not what the sandbox mounts
+        self.assertEqual((root["size_bytes"], root["avail_bytes"]), (243928241 * 4096, 15447000 * 4096))
+        self.assertEqual(root["used_pct"], 93.7)
+        self.assertEqual(boot["mount"], "/boot")
+        self.assertEqual((other["mount"], other["size_bytes"], other["used_pct"]), ("/mnt/Játék lemez", None, None))
+
+        (bt,) = d["btrfs"]
+        self.assertEqual((bt["label"], bt["devices"]), (None, ["nvme2n1p2"]))
+        self.assertEqual(bt["data"], {"used_bytes": 925107171328, "total_bytes": 986227343360})
+        self.assertEqual(bt["size_bytes"], 1951425928 * 512)
+        self.assertEqual(bt["unallocated_bytes"], 1951425928 * 512 - 986227343360 - 10737418240 - 16777216)
+        self.assertEqual(bt["errors"], {"write_errs": 0, "read_errs": 2, "flush_errs": 0,
+                                        "corruption_errs": 1, "generation_errs": 0})
+
+        disks = {x["name"]: x for x in d["disks"]}
+        self.assertEqual(sorted(disks), ["nvme1n1", "nvme2n1", "sda"])
+        live, dead, hdd = disks["nvme2n1"], disks["nvme1n1"], disks["sda"]
+        self.assertEqual((live["model"], live["transport"], live["rotational"], live["state"]),
+                         ("KINGSTON SNV3S1000G", "nvme", False, "live"))
+        self.assertEqual((live["temp_c"], live["partitions"], live["mounted"]), (44.9, 2, True))
+        self.assertEqual((live["smart"]["percent_used"], live["smart"]["passed"]), (1, True))
+        self.assertNotIn("serial_number", live["smart"])
+        self.assertEqual((dead["state"], dead["size_bytes"], dead["temp_c"], dead["mounted"]),
+                         ("dead", 0, None, False))
+        self.assertIn("failed", dead["smart"]["error"])
+        self.assertEqual((hdd["transport"], hdd["rotational"], hdd["state"], hdd["size_bytes"]),
+                         ("sata", True, None, 7814037168 * 512))
+        self.assertEqual((hdd["smart"]["reallocated"], hdd["smart"]["pending"], hdd["smart"]["model"]),
+                         (1208, 376, None))
+
+    def test_without_a_smart_summary(self) -> None:
+        self.use({})
+        d = self.ask('{"verb": "disk.status"}')["data"]
+        self.assertIsNone(d["smart_at"])
+        self.assertEqual([x["smart"] for x in d["disks"]], [None, None, None])
+        self.put("smart.json", "{broken")
+        self.assertIsNone(self.ask('{"verb": "disk.status"}')["data"]["smart_at"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

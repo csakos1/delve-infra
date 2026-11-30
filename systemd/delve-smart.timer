@@ -1,0 +1,12 @@
+# Reads the disks' SMART values a few minutes after boot and every six hours after that
+# (a sleeping disk is not woken). Install: see delve-smart.service.
+[Unit]
+Description=Delve SMART summary (timer)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

@@ -464,6 +464,28 @@ arguments and the backend's protocol are unchanged, and so is what root can do a
 users - it could before. What is new is a small process per user while it is asked.
 Without the socket the helper falls back to the old route and says so in its log.
 
+**D-63 The backend sees the machine's state through four read-only verbs.**
+`units.status`, `journal.errors`, `journal.tail` and `disk.status` run inside the
+helper's sandbox as it is - measured: the failed units of all three managers, the
+journal of the system and of both users, `statvfs` and btrfs' counters in sysfs need no
+capability. What is new on the way out of the helper is journal text: error lines of any
+unit (cut to 200 characters, long token-like runs masked) and the last 50 lines of one
+unit. The second is bounded - a unit named in `helper.env` or one that is failed right
+now, never an arbitrary one - because the backend is the network-facing side and unit
+journals hold command lines. The backend passes the text to the paired apps, does not
+store it, does not put it into a push, and does not hand it to the model. Entries of
+transient units (`run-….service`, one per command) are grouped by the program that wrote
+them: by unit every entry would be its own group.
+
+**D-64 SMART is read by a unit of its own, with two capabilities.** Asking a disk needs
+`CAP_SYS_ADMIN` (the NVMe admin command) and `CAP_SYS_RAWIO` (ATA pass-through); measured
+with the helper's sandbox, with the first, and with both. Giving them to the helper would
+give them to every verb and to whatever reaches its socket, so `delve-smart.service`
+has them instead: no socket, no input, no network, started by a timer, writing one small
+file the helper reads. The file carries no serial number. `smart_status.passed` alone is
+not the verdict - a disk here passes with 1208 reallocated and 376 pending sectors -, so
+the counters travel with it and the backend judges.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |

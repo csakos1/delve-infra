@@ -114,6 +114,7 @@ wrong thing and puts the boundary where it cannot be talked around:
 bin/
   delve-env                 writes /etc/delve/env from a development env file
   delve-helper              root helper for the backend: fixed verbs over a unix socket
+  delve-smart               SMART summary of every disk, for the helper to read (D-64)
   delve-desk                desktop agent in the operator's session: shows the phone's
                             notifications with their apps' icons (two verbs, asks the
                             backend on the loopback)
@@ -169,6 +170,7 @@ systemd/
   delve-helper.socket, delve-helper@.service   socket-activated helper, one request each
   delve-helper-user@.socket, delve-helper-user@.service   the helper's side in a user's
                             own systemd (the operator, the agent), without a login session
+  delve-smart.service, delve-smart.timer   reads the disks' SMART values every six hours
   delve-desk.service        user unit for the desktop agent (graphical session)
   hermes-gateway.override.conf  drop-in for the Hermes-generated gateway unit
   reference/                the generated unit, for reference only (not edited)
@@ -273,6 +275,33 @@ This is a record of a working setup, not a turnkey installer. Paths use
     journalctl -u 'delve-helper@*' -S -1min --no-pager | grep -c 'using -M'   # 0
     ```
     A failure on that side is one line of `journalctl -u 'delve-helper-user@*'`.
+
+    **The machine's state (Delve C1, D-63):** four more verbs, all read-only.
+    `units.status` lists the failed units of the system and of both user managers, and
+    the units named in `/etc/delve/helper.env` whatever their state (`WATCH_UNITS`,
+    `WATCH_UNITS_OPERATOR`, `WATCH_UNITS_AGENT`: full unit names separated by spaces);
+    `journal.errors` groups the last 24 hours of the journal at priority `err` and worse
+    by unit (messages cut to 200 characters, anything token-like masked);
+    `journal.tail <scope:unit>` gives the last 50 lines of a watched or a failed unit and
+    of no other; `disk.status` reads the mounted file systems, btrfs' allocation and
+    error counters and every block device from `/proc` and `/sys`. After adding the three
+    lines to `helper.env`:
+    ```sh
+    sudo install -D -m 0755 bin/delve-helper /usr/local/lib/delve/delve-helper
+    sudo delve helper units.status | head -40
+    ```
+
+    **SMART (D-64):** the helper has no capability to ask a disk, so `disk.status` shows
+    what `bin/delve-smart` leaves in `/run/delve-smart/smart.json`: a oneshot unit with
+    `CAP_SYS_ADMIN` and `CAP_SYS_RAWIO` only, a few minutes after boot and every six
+    hours. It needs `smartmontools`; a sleeping disk is not woken, serial numbers are not
+    written:
+    ```sh
+    sudo install -D -m 0755 bin/delve-smart /usr/local/lib/delve/delve-smart
+    sudo install -m 0644 systemd/delve-smart.service systemd/delve-smart.timer /etc/systemd/system/
+    sudo systemctl daemon-reload && sudo systemctl enable --now delve-smart.timer
+    sudo systemctl start delve-smart.service && python3 -m json.tool /run/delve-smart/smart.json | head -40
+    ```
     Each request is one `delve-helper@….service` instance; its journal line is
     `verb=… result=… ms=…` (`journalctl -u 'delve-helper@*' -n 20`). If a verb fails with
     `permission denied` / `Operation not permitted`, run the same request without the
@@ -408,7 +437,8 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | Test | Where | What it proves |
 |---|---|---|
 | `tests/test_agentcards.py` | CI + host | plugin tool: validation, event building, JSONL store (temp dir) |
-| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it |
+| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it; the machine's state (D-63): failed and watched units per scope, the journal's errors grouped, which unit's journal may be read, `disk.status` on a made-up `/proc` and `/sys` |
+| `tests/test_delve_smart.py` | CI + host | SMART summary (D-64): the scan, an NVMe and an ATA document, a disk that cannot be opened, a sleeping disk keeping its last values, no serial number in the file |
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
@@ -429,7 +459,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 The offline tests use only the standard library and run from any directory:
 
 ```sh
-for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_desk test_delve_term test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
+for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_smart test_delve_desk test_delve_term test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
 ```
 
 The on-host tests need the live Hermes install (its Python and modules) or the running

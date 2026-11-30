@@ -10,11 +10,13 @@ through here, as fixed verbs:
     host.status   agent.incidents  agent.cron.list  llama.models
     agent.cron.pause <job id>  agent.cron.resume <job id>  agent.cron.run <job id>
     llama.select <preset>
+    units.status  journal.errors  disk.status  journal.tail <scope:unit>
 
 Request:  one JSON line  {"verb": "<verb>"}                       (at most 1 KiB)
           or, for the verbs that take one, {"verb": "<verb>", "arg": "<job id or preset>"}
           (a Hermes job id: 6-32 lowercase hex characters; a preset name: a lowercase
-          letter or digit, then up to 39 of a-z 0-9 . _ -)
+          letter or digit, then up to 39 of a-z 0-9 . _ -; for journal.tail a scope -
+          system, operator or agent -, a colon and a full unit name)
 Response: one JSON line  {"ok": true, "verb": "<verb>", "data": {...}}
                      or  {"ok": false, "error": "<code>", "message": "<text>"}
 
@@ -32,7 +34,17 @@ Settings come from the environment (`/etc/delve/helper.env`, see
 HERMES_BIN (for the agent.* verbs), AGENT_HERMES_HOME (for agent.cron.list; default
 /home/<AGENT_USER>/.hermes), LLAMA_PRESET_DIR (default
 /home/<LLAMA_USER>/.config/delve/llama), LLAMA_MIN_CTX (the context a preset needs to be
-usable; default and lower bound 65536).
+usable; default and lower bound 65536), WATCH_UNITS, WATCH_UNITS_OPERATOR and
+WATCH_UNITS_AGENT (full unit names separated by spaces, at most 24 each: the units
+units.status reports whatever their state; the scope `operator` is LLAMA_USER's manager).
+
+The machine's state (D-63), all read-only: units.status lists the failed units of the
+system and of the two user managers and the watched ones; journal.errors groups the
+journal's entries of priority err and worse of the last 24 hours by where they came from;
+journal.tail gives the last 50 lines of one unit, and only of a watched or a failed one;
+disk.status reads the mounted file systems, btrfs' own counters and the block devices from
+/proc and /sys, and the SMART summary `delve-smart.service` leaves in /run/delve-smart
+(this helper has no capability to ask a disk itself, D-64).
 
 The user managers (D-62): what this helper asks of the llama user's and the agent's
 systemd it sends to that user's side, `delve-helper-user@<user>.socket` - this same file
@@ -46,6 +58,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import signal
 import socket
@@ -68,10 +81,32 @@ CRON_LIST_MAX = 2 * 1024 * 1024
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 NVIDIA_SMI = "/usr/bin/nvidia-smi"
+JOURNALCTL = "/usr/bin/journalctl"
 PYTHON = "/usr/bin/python3"
 LN = "/usr/bin/ln"
 SELF = "/usr/local/lib/delve/delve-helper"  # where the units install this file
 PROC = "/proc"  # replaced in tests
+SYS = "/sys"  # replaced in tests
+SMART_FILE = "/run/delve-smart/smart.json"  # written by bin/delve-smart; replaced in tests
+
+# the machine's state (D-63)
+LIST_TIMEOUT_S = 8
+JOURNAL_TIMEOUT_S = 20
+SCOPES = ("system", "operator", "agent")
+WATCH_KEYS = {"system": "WATCH_UNITS", "operator": "WATCH_UNITS_OPERATOR", "agent": "WATCH_UNITS_AGENT"}
+WATCH_MAX = 24
+FAILED_MAX = 50
+ERRORS_HOURS = 24
+ERRORS_MAX_ENTRIES = 20000  # a noisy day must not push the rare lines out
+ERRORS_MAX_GROUPS = 30
+TAIL_LINES = 50
+MESSAGE_MAX = 200
+TAIL_MESSAGE_MAX = 500
+SMART_MAX_BYTES = 256 * 1024
+_FULL_UNIT = (r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,118}"
+              r"\.(?:service|socket|timer|mount|automount|path|target|scope|slice|swap)")
+FULL_UNIT_RE = re.compile(_FULL_UNIT)
+TAIL_ARG_RE = re.compile(r"(?:system|operator|agent):" + _FULL_UNIT)
 
 # the user side (D-62): one socket per user, root's alone
 USER_SOCKET_DIR = "/run/delve-helper-user"  # replaced in tests
@@ -867,6 +902,457 @@ def llama_select(name: str, env: dict[str, str] | None = None) -> dict[str, Any]
     return {"active": name, "previous": listing["active"], "model": row}
 
 
+# --- the machine's state: units, journal, disks (D-63) ---------------------------------
+
+WATCH_PROPS = ("Id", "LoadState", "ActiveState", "SubState", "Result", "ActiveEnterTimestamp",
+               "InactiveEnterTimestamp", "NRestarts")
+JOURNAL_FIELDS = ("MESSAGE", "PRIORITY", "_SYSTEMD_UNIT", "_SYSTEMD_USER_UNIT",
+                  "SYSLOG_IDENTIFIER", "_TRANSPORT", "_UID", "_COMM", "UNIT", "USER_UNIT")
+# units systemd names by itself for one command or one login: no two entries share one
+_TRANSIENT_RE = re.compile(r"(?:run-[A-Za-z0-9-]+|session-c?\d+)\.(?:service|scope)")
+_SECRET_RE = re.compile(r"[A-Za-z0-9+=_-]{40,}")
+REAL_FS = ("btrfs", "ext2", "ext3", "ext4", "xfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3",
+           "fuseblk")
+# what the sandbox itself mounts over the root file system
+SANDBOX_MOUNTS = ("/tmp", "/var/tmp", "/root")
+NOT_DISKS = ("loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd")
+BTRFS_ERRORS = ("write_errs", "read_errs", "flush_errs", "corruption_errs", "generation_errs")
+SMART_KEYS = ("type", "error", "standby", "checked_at", "passed", "exit_status", "model",
+              "firmware", "capacity_bytes", "rotation_rpm", "temp_c", "power_on_hours",
+              "power_cycles", "percent_used", "spare_pct", "spare_threshold_pct",
+              "critical_warning", "media_errors", "error_log_entries", "unsafe_shutdowns",
+              "reallocated", "pending", "offline_uncorrectable", "reported_uncorrectable",
+              "crc_errors")
+
+
+def _uid_of(user: str) -> int | None:
+    try:
+        return pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return None
+
+
+UID_OF: Callable[[str], int | None] = _uid_of  # replaced in tests
+
+
+def _one_line_text(value: Any, limit: int) -> str:
+    """A journal field as one line: a string, or the byte list journald gives for a
+    message that is not UTF-8; anything that looks like a token is masked."""
+    if isinstance(value, list):
+        try:
+            value = bytes(value).decode("utf-8", "replace")
+        except (ValueError, TypeError):
+            value = ""
+    if not isinstance(value, str):
+        return ""
+    flat = _SECRET_RE.sub("[…]", " ".join(value.split()))
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def watch_units(env: dict[str, str] | None = None) -> dict[str, list[str]]:
+    env = os.environ if env is None else env
+    out: dict[str, list[str]] = {}
+    for scope in SCOPES:
+        names = env.get(WATCH_KEYS[scope], "").split()
+        if len(names) > WATCH_MAX or any(not FULL_UNIT_RE.fullmatch(n) for n in names):
+            raise HelperError(
+                "failed", f"{WATCH_KEYS[scope]} is not a list of at most {WATCH_MAX} full unit names"
+            )
+        out[scope] = list(dict.fromkeys(names))
+    return out
+
+
+def _scope_user(cfg: dict[str, str], scope: str) -> str:
+    return cfg["llama_user"] if scope == "operator" else cfg["agent_user"]
+
+
+def _systemctl(cfg: dict[str, str], scope: str, args: Sequence[str]) -> str:
+    if scope == "system":
+        p = RUN([SYSTEMCTL, *args], LIST_TIMEOUT_S)
+    else:
+        p = _as_user(_scope_user(cfg, scope), [SYSTEMCTL, "--user", *args], LIST_TIMEOUT_S)
+    if p.returncode != 0:
+        raise HelperError("failed", _first_line(p.stderr) or f"systemctl exit {p.returncode}")
+    return p.stdout
+
+
+def parse_failed(text: str) -> list[dict[str, Any]]:
+    """`systemctl list-units --failed --output=json` -> [{unit, sub, description}]."""
+    try:
+        rows = json.loads(text) if text.strip() else []
+    except ValueError as exc:
+        raise HelperError("failed", "list-units: not JSON") from exc
+    if not isinstance(rows, list):
+        raise HelperError("failed", "list-units: not a list")
+    out = []
+    for row in rows[:FAILED_MAX]:
+        if isinstance(row, dict) and isinstance(row.get("unit"), str):
+            out.append({
+                "unit": row["unit"][:128],
+                "sub": _one_line_text(row.get("sub"), 40) or None,
+                "description": _one_line_text(row.get("description"), 120) or None,
+            })
+    return out
+
+
+def parse_watched(text: str, names: Sequence[str]) -> list[dict[str, Any]]:
+    """`systemctl show <units…>` (blocks separated by an empty line) -> one row per asked
+    unit, in the asked order; a unit systemd did not answer for is `load: unknown`."""
+    found: dict[str, dict[str, Any]] = {}
+    for block in text.split("\n\n"):
+        props: dict[str, str] = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                props[key.strip()] = value.strip()
+        if props.get("Id"):
+            found[props["Id"]] = {
+                "unit": props["Id"],
+                "load": props.get("LoadState") or None,
+                "active": props.get("ActiveState") or None,
+                "sub": props.get("SubState") or None,
+                "result": props.get("Result") or None,
+                "active_since": _timestamp(props.get("ActiveEnterTimestamp", "")),
+                "inactive_since": _timestamp(props.get("InactiveEnterTimestamp", "")),
+                "restarts": _int(props.get("NRestarts")),
+            }
+    blank = {"load": "unknown", "active": None, "sub": None, "result": None,
+             "active_since": None, "inactive_since": None, "restarts": None}
+    return [found.get(name) or {"unit": name, **blank} for name in names]
+
+
+def _failed(cfg: dict[str, str], scope: str) -> list[dict[str, Any]]:
+    args = ["list-units", "--failed", "--output=json", "--no-pager"]
+    return parse_failed(_systemctl(cfg, scope, args))
+
+
+def units_status(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Per scope: the failed units and the watched ones. A scope that cannot be asked (a
+    user who is not logged in) says so in `error`; the others are still answered."""
+    cfg = settings(env)
+    watch = watch_units(env)
+    scopes = []
+    for scope in SCOPES:
+        row: dict[str, Any] = {"scope": scope, "error": None, "failed": [], "watched": []}
+        try:
+            row["failed"] = _failed(cfg, scope)
+            if watch[scope]:
+                args = ["show", "--timestamp=unix", "-p", ",".join(WATCH_PROPS), *watch[scope]]
+                row["watched"] = parse_watched(_systemctl(cfg, scope, args), watch[scope])
+        except HelperError as exc:
+            row["error"] = exc.message[:200]
+        scopes.append(row)
+    return {"scopes": scopes}
+
+
+def _journal(args: Sequence[str]) -> list[dict[str, Any]]:
+    argv = [JOURNALCTL, *args, "-o", "json", "--no-pager"]
+    p = RUN(argv, JOURNAL_TIMEOUT_S)
+    if p.returncode != 0:
+        raise HelperError("failed", f"journalctl: {_first_line(p.stderr) or f'exit {p.returncode}'}")
+    out = []
+    for line in p.stdout.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            out.append(entry)
+    return out
+
+
+def _entry_time(entry: dict[str, Any]) -> int | None:
+    usec = _int(entry.get("__REALTIME_TIMESTAMP")) if isinstance(
+        entry.get("__REALTIME_TIMESTAMP"), str) else None
+    return usec // 1_000_000 if usec else None
+
+
+def _entry_origin(entry: dict[str, Any], users: dict[int, str]) -> tuple[str, str]:
+    """(scope, source) of a journal entry. A message of systemd about a unit belongs to
+    that unit; an entry of a transient unit to the program that wrote it."""
+    def field(name: str) -> str:
+        return _one_line_text(entry.get(name), 128)
+
+    uid = _int(field("_UID"))
+    whose = users.get(uid, f"uid {uid}") if uid is not None else "system"
+    if field("UNIT"):
+        scope, source = "system", field("UNIT")
+    elif field("USER_UNIT"):
+        scope, source = whose, field("USER_UNIT")
+    elif field("_SYSTEMD_USER_UNIT"):
+        scope, source = whose, field("_SYSTEMD_USER_UNIT")
+    elif field("_SYSTEMD_UNIT"):
+        scope, source = "system", field("_SYSTEMD_UNIT")
+    else:
+        scope, source = "system", ""
+    if not source or _TRANSIENT_RE.fullmatch(source):
+        source = field("SYSLOG_IDENTIFIER") or field("_COMM") or field("_TRANSPORT") or "journal"
+    return scope, source
+
+
+def group_errors(entries: Sequence[dict[str, Any]], users: dict[int, str]) -> dict[str, Any]:
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in entries:
+        scope, source = _entry_origin(entry, users)
+        g = groups.setdefault((scope, source), {
+            "scope": scope, "source": source, "count": 0, "priority": 7,
+            "last_at": None, "last_message": "",
+        })
+        g["count"] += 1
+        priority = _int(_one_line_text(entry.get("PRIORITY"), 4))
+        if priority is not None:
+            g["priority"] = min(g["priority"], priority)
+        at = _entry_time(entry)
+        if g["last_at"] is None or (at is not None and at >= g["last_at"]):
+            g["last_at"] = at
+            g["last_message"] = _one_line_text(entry.get("MESSAGE"), MESSAGE_MAX)
+    rows = sorted(groups.values(), key=lambda g: (-(g["last_at"] or 0), g["source"]))
+    return {
+        "hours": ERRORS_HOURS,
+        "entries": len(entries),
+        "truncated": len(entries) >= ERRORS_MAX_ENTRIES,
+        "sources": len(rows),
+        "groups": rows[:ERRORS_MAX_GROUPS],
+    }
+
+
+def _users(cfg: dict[str, str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for scope in ("agent", "operator"):
+        uid = UID_OF(_scope_user(cfg, scope))
+        if uid is not None:
+            out[uid] = scope
+    return out
+
+
+def journal_errors(env: dict[str, str] | None = None) -> dict[str, Any]:
+    cfg = settings(env)
+    entries = _journal([
+        "-p", "err", "-S", f"-{ERRORS_HOURS}h", "-n", str(ERRORS_MAX_ENTRIES),
+        "--output-fields=" + ",".join(JOURNAL_FIELDS),
+    ])
+    return group_errors(entries, _users(cfg))
+
+
+def journal_tail(arg: str, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """The last lines of one unit - of a watched one, or of one that is failed right now."""
+    if not TAIL_ARG_RE.fullmatch(arg):
+        raise HelperError("bad_request", "invalid unit")
+    scope, unit = arg.split(":", 1)
+    cfg = settings(env)
+    if unit not in watch_units(env)[scope] and unit not in [f["unit"] for f in _failed(cfg, scope)]:
+        raise HelperError("unit_not_found", f"{unit} is neither watched nor failed")
+    if scope == "system":
+        match = ["-u", unit]
+    else:
+        uid = UID_OF(_scope_user(cfg, scope))
+        if uid is None:
+            raise HelperError("failed", f"no such user for the scope {scope}")
+        match = [f"_SYSTEMD_USER_UNIT={unit}", f"_UID={uid}"]
+    entries = _journal([*match, "-n", str(TAIL_LINES), "--output-fields=MESSAGE,PRIORITY"])
+    return {
+        "scope": scope,
+        "unit": unit,
+        "lines": [
+            {
+                "at": _entry_time(e),
+                "priority": _int(_one_line_text(e.get("PRIORITY"), 4)),
+                "message": _one_line_text(e.get("MESSAGE"), TAIL_MESSAGE_MAX),
+            }
+            for e in entries[-TAIL_LINES:]
+        ],
+    }
+
+
+def _sys_text(*parts: str) -> str | None:
+    try:
+        with open(os.path.join(SYS, *parts), encoding="utf-8", errors="replace") as f:
+            return f.read(4096).strip()
+    except OSError:
+        return None
+
+
+def _sys_int(*parts: str) -> int | None:
+    return _int(_sys_text(*parts))
+
+
+def _sys_list(*parts: str) -> list[str]:
+    try:
+        return sorted(os.listdir(os.path.join(SYS, *parts)))
+    except OSError:
+        return []
+
+
+def _mounts() -> dict[str, list[tuple[str, str]]]:
+    """/proc/self/mounts -> device -> [(mount point, type)], real file systems only."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    try:
+        with open(os.path.join(PROC, "self", "mounts"), encoding="utf-8", errors="replace") as f:
+            text = f.read(1024 * 1024)
+    except OSError as exc:
+        raise HelperError("failed", f"/proc/self/mounts: {exc.strerror or exc}") from exc
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[2] not in REAL_FS or not parts[0].startswith("/dev/"):
+            continue
+        if os.path.basename(parts[0]).startswith(NOT_DISKS):
+            continue
+        target = re.sub(  # the kernel writes a space as \040, a tab as \011 …
+            rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8) & 0xFF]), parts[1].encode("utf-8")
+        ).decode("utf-8", "replace")
+        if target in SANDBOX_MOUNTS or target.startswith("/run/"):
+            continue
+        out.setdefault(parts[0], []).append((target, parts[2]))
+    return out
+
+
+STATVFS: Callable[[str], os.statvfs_result] = os.statvfs  # replaced in tests
+
+
+def filesystems(mounts: dict[str, list[tuple[str, str]]]) -> list[dict[str, Any]]:
+    """One row per mounted device (btrfs subvolumes share one), at its shortest mount point."""
+    out = []
+    for source, points in mounts.items():
+        points = sorted(points, key=lambda p: (len(p[0]), p[0]))
+        mount, fstype = points[0]
+        row: dict[str, Any] = {
+            "source": source, "mount": mount, "fstype": fstype,
+            "mounts": [p[0] for p in points][:16],
+            "size_bytes": None, "used_bytes": None, "avail_bytes": None, "used_pct": None,
+        }
+        try:
+            v = STATVFS(mount)
+        except OSError:
+            out.append(row)
+            continue
+        size, avail = v.f_blocks * v.f_frsize, v.f_bavail * v.f_frsize
+        used = size - v.f_bfree * v.f_frsize
+        row.update(size_bytes=size, used_bytes=used, avail_bytes=avail)
+        if used + avail > 0:  # as df counts it: of what an unprivileged user can fill
+            row["used_pct"] = round(100.0 * used / (used + avail), 1)
+        out.append(row)
+    return sorted(out, key=lambda r: (len(r["mount"]), r["mount"]))
+
+
+def btrfs_status() -> list[dict[str, Any]]:
+    """btrfs' own numbers from sysfs: allocation per kind, what is not allocated to any
+    chunk yet, and the per-device error counters (`btrfs device stats`)."""
+    out = []
+    for uuid in _sys_list("fs", "btrfs"):
+        if not re.fullmatch(r"[0-9a-f-]{36}", uuid):
+            continue
+        devices = _sys_list("fs", "btrfs", uuid, "devices")
+        row: dict[str, Any] = {
+            "uuid": uuid,
+            "label": _sys_text("fs", "btrfs", uuid, "label") or None,
+            "devices": devices[:32],
+        }
+        allocated = 0
+        for kind in ("data", "metadata", "system"):
+            base = ("fs", "btrfs", uuid, "allocation", kind)
+            row[kind] = {
+                "used_bytes": _sys_int(*base, "bytes_used"),
+                "total_bytes": _sys_int(*base, "total_bytes"),
+            }
+            allocated += _sys_int(*base, "disk_total") or 0
+        sectors = [_sys_int("fs", "btrfs", uuid, "devices", d, "size") for d in devices]
+        size = sum(s * 512 for s in sectors if s) if sectors and all(sectors) else None
+        row["size_bytes"] = size
+        row["unallocated_bytes"] = max(size - allocated, 0) if size and allocated else None
+        errors: dict[str, int] | None = None
+        for dev in _sys_list("fs", "btrfs", uuid, "devinfo"):
+            text = _sys_text("fs", "btrfs", uuid, "devinfo", dev, "error_stats")
+            for line in (text or "").splitlines():
+                name, _, value = line.partition(" ")
+                if name in BTRFS_ERRORS and _int(value.strip()) is not None:
+                    errors = errors if errors is not None else dict.fromkeys(BTRFS_ERRORS, 0)
+                    errors[name] += int(value)
+        row["errors"] = errors
+        out.append(row)
+    return out
+
+
+def _disk_temp(name: str) -> float | None:
+    for sub in (("device",), ("device", "hwmon")):
+        for h in _sys_list("block", name, *sub):
+            if h.startswith("hwmon"):
+                milli = _sys_int("block", name, *sub, h, "temp1_input")
+                if milli is not None:
+                    return round(milli / 1000, 1)
+    return None
+
+
+def smart_summary() -> tuple[int | None, dict[str, dict[str, Any]]]:
+    """What bin/delve-smart left: (when it ran, device -> its values). Nothing if it never ran."""
+    try:
+        with open(SMART_FILE, encoding="utf-8") as f:
+            data = json.loads(f.read(SMART_MAX_BYTES + 1))
+        devices = data["devices"]
+        checked = data.get("checked_at")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, {}
+    out: dict[str, dict[str, Any]] = {}
+    for dev in devices if isinstance(devices, list) else []:
+        if not isinstance(dev, dict) or not isinstance(dev.get("name"), str):
+            continue
+        row: dict[str, Any] = {}
+        for key in SMART_KEYS:
+            value = dev.get(key)
+            if isinstance(value, str):
+                value = value[:200]
+            row[key] = value if isinstance(value, (str, int, float, bool)) else None
+        out[dev["name"][:40]] = row
+    return (checked if isinstance(checked, int) and not isinstance(checked, bool) else None), out
+
+
+def disks(mounts: dict[str, list[tuple[str, str]]], smart: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every physical disk, mounted or not; an NVMe controller the kernel gave up on is
+    still listed (`state: dead`)."""
+    mounted = {os.path.basename(source) for source in mounts}
+    out = []
+    for name in _sys_list("block"):
+        if name.startswith(NOT_DISKS):
+            continue
+        real = os.path.realpath(os.path.join(SYS, "block", name))
+        controller = name
+        if name.startswith("nvme"):
+            transport = "nvme"
+            controller = os.path.basename(os.path.realpath(os.path.join(SYS, "block", name, "device")))
+        elif "/usb" in real:
+            transport = "usb"
+        elif "/ata" in real:
+            transport = "sata"
+        else:
+            transport = None
+        sectors = _sys_int("block", name, "size")
+        parts = [p for p in _sys_list("block", name) if p.startswith(name)]
+        rotational = _sys_text("block", name, "queue", "rotational")
+        out.append({
+            "name": name,
+            "model": _one_line_text(_sys_text("block", name, "device", "model"), 80) or None,
+            "transport": transport,
+            "rotational": rotational == "1" if rotational in ("0", "1") else None,
+            "size_bytes": sectors * 512 if sectors is not None else None,
+            "state": _sys_text("block", name, "device", "state") if transport == "nvme" else None,
+            "temp_c": _disk_temp(name),
+            "partitions": len(parts),
+            "mounted": any(p in mounted for p in [name, *parts]),
+            "smart": smart.get(controller),
+        })
+    return out
+
+
+def disk_status() -> dict[str, Any]:
+    mounts = _mounts()
+    smart_at, smart = smart_summary()
+    return {
+        "filesystems": filesystems(mounts),
+        "btrfs": btrfs_status(),
+        "disks": disks(mounts, smart),
+        "smart_at": smart_at,
+    }
+
+
 # --- dispatch -----------------------------------------------------------------------
 
 
@@ -885,6 +1371,14 @@ def handle(verb: str, env: dict[str, str] | None = None, arg: str | None = None)
         return llama_models(env)
     if verb == "llama.select":
         return llama_select(arg or "", env)
+    if verb == "units.status":
+        return units_status(env)
+    if verb == "journal.errors":
+        return journal_errors(env)
+    if verb == "journal.tail":
+        return journal_tail(arg or "", env)
+    if verb == "disk.status":
+        return disk_status()
     cfg = settings(env)
     if verb == "llama.status":
         return _show(cfg["llama_user"], cfg["llama_unit"])
@@ -911,12 +1405,17 @@ VERBS = (
     "agent.cron.run",
     "llama.models",
     "llama.select",
+    "units.status",
+    "journal.errors",
+    "journal.tail",
+    "disk.status",
 )
 ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run")
 # verb -> (what its one argument must look like, how the error names it)
 ARG_RULES = {
     **{verb: (JOB_ID_RE, "job id") for verb in ARG_VERBS},
     "llama.select": (PRESET_RE, "preset"),
+    "journal.tail": (TAIL_ARG_RE, "scope:unit"),
 }
 
 

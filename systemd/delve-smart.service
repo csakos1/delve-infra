@@ -1,0 +1,50 @@
+# SMART summary of every disk for the privileged helper (D-64): bin/delve-smart asks each
+# disk once and leaves /run/delve-smart/smart.json; `disk.status` of the helper reads it.
+# The only Delve unit with capabilities, and only these two: CAP_SYS_ADMIN for the NVMe
+# admin command, CAP_SYS_RAWIO for ATA pass-through (both measured: without them smartctl
+# gets "Permission denied" or no SMART data). It takes no input and has no network.
+# Needs smartmontools. Install: bin/delve-smart -> /usr/local/lib/delve/delve-smart
+# (root 0755), this file and delve-smart.timer -> /etc/systemd/system/,
+# `systemctl enable --now delve-smart.timer`, `systemctl start delve-smart.service`.
+[Unit]
+Description=Delve SMART summary
+ConditionPathExists=/usr/bin/smartctl
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 -I /usr/local/lib/delve/delve-smart
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=300
+MemoryMax=256M
+TasksMax=32
+RuntimeDirectory=delve-smart
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+
+UMask=0022
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RAWIO
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+IPAddressDeny=any
