@@ -64,6 +64,7 @@ fixtures that pin the behaviour down.
 | Hermes gateway + API server | dedicated `agent` user | `127.0.0.1:8642` | systemd user unit + drop-in, linger |
 | `balaton-water`, `arch-updates`, `watch:*` jobs | `agent` (inside the gateway's scheduler) | – | Hermes cron, `--no-agent` |
 | `delve-backend` | system user `delve` | `127.0.0.1:8700`; tailnet via `tailscale serve` | system unit (`systemd/delve-backend.service`) |
+| `delve-stt` (speech to text, Parakeet on the CPU) | dynamic user, no network | `/run/delve-stt.sock` (root:delve 0660) | system socket unit, the first request starts it (D-66) |
 | phone client | – | – | planned |
 
 Everything starts from systemd at boot without a graphical login. The gateway waits
@@ -123,6 +124,13 @@ bin/
                             `delve-progress` by a script that says how far it is)
   render-sudoers            fills etc/sudoers.d/agent.template from site.env, checks disks exist
   wait-llama.sh             ExecStartPre: wait up to 120 s for llama-server /health
+stt/
+  delve-stt.cpp             speech to text for the backend (D-66): a Parakeet model from
+                            whisper.cpp's libparakeet on the CPU, kept loaded; one JSON
+                            line and the audio in, one line out, over a unix socket
+  CMakeLists.txt            static, CPU-only build against a whisper.cpp checkout
+  WHISPER_COMMIT            the whisper.cpp commit it is built and tested with
+  fake_parakeet.cpp         a stand-in for the model, for tests/test_delve_stt.py
 shell/
   delve-term.zsh            zsh hook (preexec / precmd): reports the commands that run
                             longer than 10 s; sourced from the operator's ~/.zshrc
@@ -172,6 +180,8 @@ systemd/
                             own systemd (the operator, the agent), without a login session
   delve-smart.service, delve-smart.timer   reads the disks' SMART values every six hours
   delve-desk.service        user unit for the desktop agent (graphical session)
+  delve-stt.socket, delve-stt.service   speech to text, started by the backend's first
+                            request and kept running (D-66)
   hermes-gateway.override.conf  drop-in for the Hermes-generated gateway unit
   reference/                the generated unit, for reference only (not edited)
 tests/
@@ -439,7 +449,32 @@ This is a record of a working setup, not a turnkey installer. Paths use
     never reported; add your own before or after the `source` line:
     `DELVE_TERM_IGNORE+=("flutter run" "npm run dev")`. `DELVE_TERM_OFF=1` turns it off
     in one shell. A command typed with a leading space is reported without its text.
-24. **Reboot without logging in**, connect over SSH, run `ops/post-boot-check.sh`.
+24. **Speech recognition (Delve V3a, D-66):** the phone's own recognizer has no Hungarian,
+    so the app sends a spoken question to the backend, and the backend to `delve-stt` on
+    this machine: NVIDIA's Parakeet TDT 0.6B v3 through whisper.cpp's libparakeet, on the
+    CPU (no VRAM), loaded by the first request and kept in memory (about 1.3 GB). It is
+    built statically, CPU only, against whisper.cpp at the commit in `stt/WHISPER_COMMIT`
+    (about a minute); the model is the one `stt-bench` measured
+    (`https://huggingface.co/ggml-org/parakeet-GGUF`, `ggml-parakeet-tdt-0.6b-v3-f16.bin`):
+    ```sh
+    git -C ~/src/whisper.cpp fetch -q origin && git -C ~/src/whisper.cpp checkout -q "$(cat stt/WHISPER_COMMIT)"
+    cmake -S stt -B ~/src/delve-stt-build -DWHISPER_DIR="$HOME/src/whisper.cpp" && cmake --build ~/src/delve-stt-build -j --target delve-stt
+    sudo install -D -m 0755 ~/src/delve-stt-build/delve-stt /usr/local/lib/delve/delve-stt
+    sudo install -D -m 0644 ~/models/whisper/ggml-parakeet-tdt-0.6b-v3-f16.bin /usr/local/share/delve-stt/ggml-parakeet-tdt-0.6b-v3-f16.bin
+    sudo install -m 0644 systemd/delve-stt.socket systemd/delve-stt.service /etc/systemd/system/
+    sudo systemctl daemon-reload && sudo systemctl enable --now delve-stt.socket
+    ```
+    Check it alone with a recording (`--file` answers once, without the socket):
+    `~/src/delve-stt-build/delve-stt --model ~/models/whisper/ggml-parakeet-tdt-0.6b-v3-f16.bin --threads 8 --file sample.wav`,
+    and through the socket as the backend would (backend API 30): `sudo delve stt < sample.wav`.
+    `journalctl -u delve-stt` says `ready: model … loaded in … ms` once and
+    `transcribe seconds=… ms=… chars=…` per request - never the text; nothing is written
+    to disk. The service has no network, a dynamic user and no writable path; a crash or a
+    failed start costs one request, the socket starts it again. To see it in the app's
+    Machine view, add `delve-stt.socket` to `WATCH_UNITS` in `/etc/delve/helper.env`.
+    Words the model hears wrong (a name, `llama-server`) are corrected by the backend
+    (`/etc/delve/stt-fixes.conf`, see the backend's README, "Speech recognition").
+25. **Reboot without logging in**, connect over SSH, run `ops/post-boot-check.sh`.
 
 ## Tests
 
@@ -450,6 +485,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | `tests/test_delve_smart.py` | CI + host | SMART summary (D-64): the scan, an NVMe and an ATA document, a disk that cannot be opened, a sleeping disk keeping its last values, no serial number in the file |
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
+| `tests/test_delve_stt.py` | CI (stt job) + host | speech to text (D-66), with `delve-stt-fake` (the program with a stand-in for the model): the health answer, WAV at 8 / 16 / 44.1 / 48 kHz mono and stereo reaching the model as 16 kHz samples, the text tidied and in UTF-8, silence as an empty text, the length and size limits (the client still gets its answer), bad request lines, short and long bodies, audio that does not decode, a stalled client, nothing of the text in the log, the idle exit, the socket from systemd (fd 3), refusing to start without a socket or a model |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
 | `tests/test_water_schema.py` | CI + host | `water` payload validator: ranges, types, time window, unknown fields |
 | `tests/test_water_level.py` | CI + host | gauge table parser against the synthetic fixture + 13 malformed variants |
@@ -469,6 +505,13 @@ The offline tests use only the standard library and run from any directory:
 
 ```sh
 for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_smart test_delve_desk test_delve_term test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
+```
+
+`tests/test_delve_stt.py` needs a build with the stand-in model (it skips without one):
+
+```sh
+cmake -S stt -B /tmp/stt -DWHISPER_DIR="$HOME/src/whisper.cpp" -DDELVE_STT_TEST=ON && cmake --build /tmp/stt -j --target delve-stt-fake
+DELVE_STT_FAKE=/tmp/stt/delve-stt-fake python3 -I tests/test_delve_stt.py
 ```
 
 The on-host tests need the live Hermes install (its Python and modules) or the running

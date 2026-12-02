@@ -1,0 +1,15 @@
+# Delve speech recognition (D-66): the backend (group delve) connects, one request per
+# connection; the first connection starts delve-stt.service, which then keeps the model
+# loaded. Install: /etc/systemd/system/, `systemctl enable --now delve-stt.socket`.
+[Unit]
+Description=Delve speech recognition socket
+
+[Socket]
+ListenStream=/run/delve-stt.sock
+SocketUser=root
+SocketGroup=delve
+SocketMode=0660
+Accept=no
+
+[Install]
+WantedBy=sockets.target

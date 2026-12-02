@@ -503,6 +503,32 @@ told as `unfinished`. The answer is bounded - the newest 200 transactions, 300 n
 packages each, 1500 in all, the counts always whole - to stay inside the one line the
 backend reads.
 
+## Speech (Delve V3)
+
+**D-66 Speech is recognized on this machine, on the CPU, by a Parakeet model kept in
+memory.** Measured on 2026-12-02 with two Hungarian sentences recorded on the phone
+(6 s and 14 s): the Pixel's on-device recognizer has no Hungarian at all
+(`ERROR_LANGUAGE_NOT_SUPPORTED`, not even downloadable), and its online one would send
+the voice to Google. On this machine Whisper large-v3-turbo needs 5-6 s on
+the CPU for either sentence, and the GPUs are full with the model presets; NVIDIA's
+Parakeet TDT 0.6B v3 (whisper.cpp's libparakeet) needs 0.3-0.6 s on 4 CPU threads with
+about the same accuracy - better on the short sentence, a little worse on the long one,
+and all of them miss `llama-server` and `Siófok` (the backend corrects such words from a
+list). Started once per request (`parakeet-cli`) it costs 0.7-1.0 s even CPU-only with 8
+threads, 0.4-0.5 s of it loading the model, and more when the file has fallen out of the
+page cache next to the large models' mappings; so `delve-stt` loads it once and keeps it
+(about 1.3 GB of 32 GB RAM). systemd holds the socket (`root:delve 0660`, like the
+helper's) and starts the program with the first request, so nothing is loaded until
+speech is used. The process takes audio and returns text and nothing else: a dynamic
+user, no network, no writable path, no capabilities; the audio is never written and the
+text never logged (its length is). One request at a time - a phone's question is a few
+seconds of audio and an answer well under a second; a client that stalls is cut after 15
+seconds. The protocol is the helper's shape (one JSON line, then the audio's bytes; one
+JSON line back), so the backend needs no HTTP client for a unix socket, and the program
+needs no HTTP server. The build is static and CPU-only against a pinned whisper.cpp
+commit (`stt/WHISPER_COMMIT`): libparakeet is new and its API may move, so it is moved
+on purpose, with `tests/test_delve_stt.py` (a stand-in for the model) in CI.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -531,4 +557,8 @@ backend reads.
 | Backend fetching the news feeds itself | rejected | no URL guard, no Chromium, it holds the database and tokens; the agent's user collects (D-58) |
 | Browser user agent or unofficial API tokens for feeds that refuse | rejected | a refusing feed stays out; Reddit's API needs approval since 2025-11 (D-58) |
 | The app watching its terminal's output for the end of a command | rejected | a phone app in the background or closed sees nothing; the shell knows for certain (D-60) |
+| The phone's own speech recognizer | rejected | no Hungarian on the Pixel, on-device or downloadable; the online one sends the voice to Google (D-66) |
+| Whisper large-v3-turbo for speech | rejected | 5-6 s on the CPU for a sentence; the GPUs are full with the presets (D-66) |
+| `parakeet-cli` started per request | rejected | 0.4-0.5 s of every answer is loading the model, more after the page cache dropped it (D-66) |
+| whisper.cpp's HTTP server for speech | rejected | it serves Whisper models, not Parakeet; an HTTP stack for one local caller (D-66) |
 | Tailscale SSH for the app's terminal | rejected | any app on the phone's VPN could log in; the SSH library does not do its check mode (D-48) |
