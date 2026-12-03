@@ -529,6 +529,37 @@ needs no HTTP server. The build is static and CPU-only against a pinned whisper.
 commit (`stt/WHISPER_COMMIT`): libparakeet is new and its API may move, so it is moved
 on purpose, with `tests/test_delve_stt.py` (a stand-in for the model) in CI.
 
+**D-67 Answers are read aloud on this machine by OmniVoice, in a designed voice, with the
+language model on the GPU and the audio tokenizer on the CPU.** The phone's Hungarian voice
+(Google's `hu-hu-x-kfl-local`) sounds robotic, and the voices that do not are in the cloud.
+On 2026-12-03 three local models read the same five sentences in a blind test: OmniVoice
+0.2.1 (k2-fsa, 0.6B, Apache 2.0) clearly won - numbers and English words right - over
+F5-TTS Hungarian (rushed, wrong numbers; non-commercial licence) and MOSS-TTS-Nano
+(unusable). None of the three free recordings was liked, so the voice was chosen in a
+second round from voices designed by OmniVoice itself, recordings of FLEURS and the earlier
+one: D06 ("male, middle-aged, very low pitch", seed 1). It is kept as its sample
+(`tts/voices/d06.wav` and its text) and cloned at every start, because a seed gives another
+voice on another version or card; nobody's voice is behind it. Next to the Ornith preset
+the 4070 SUPER has about 5 GB free, and the whole model on the card runs out of memory
+while encoding the sample - the audio tokenizer, not the language model, needs the memory.
+So only the language model goes to the card (fp16, about 1.4 GB, at most 1.7 GB), the
+tokenizer stays on the CPU, and 16 decoding steps instead of 32 sound the same: a 5 s
+sentence in 0.72 s, RTF 0.16 (measured with the Ornith running, "B16"). All on the CPU
+would be RTF 10. The presets do not change for it: before loading, `delve-tts` checks the
+card's free memory against the 1.5 GB the desktop keeps and answers `busy` when it does
+not fit (the large presets); once loaded it may not grow past that. Loaded it holds 1.4 GB
+of VRAM and 4.6 GB of RAM, so it loads on demand (the backend warms it up when a question
+was spoken) and exits after 15 idle minutes or when the backend starts `llama-server`.
+The text it gets is already prepared by the backend (numbers, units, abbreviations written
+out - the model read `86 cm` and `2,5` wrong, `86 centiméter` and `kettő egész öt tized`
+right). The shape is `delve-stt`'s: a socket systemd holds (`root:delve 0660`), one JSON
+line in, one line and the WAV out, one request at a time, a dynamic user without network,
+nothing written but its private `/tmp`, the text never logged. Unlike `delve-stt` it needs
+the NVIDIA device nodes and executable memory (CUDA), so `PrivateDevices` and
+`MemoryDenyWriteExecute` are off for it. The model is a plain copy of the measured snapshot
+and Hugging Face is offline with its hub kernels off, so nothing is fetched at run time;
+the venv is the measured one, pinned (`tts/requirements.lock`), and moved on purpose.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -561,4 +592,11 @@ on purpose, with `tests/test_delve_stt.py` (a stand-in for the model) in CI.
 | Whisper large-v3-turbo for speech | rejected | 5-6 s on the CPU for a sentence; the GPUs are full with the presets (D-66) |
 | `parakeet-cli` started per request | rejected | 0.4-0.5 s of every answer is loading the model, more after the page cache dropped it (D-66) |
 | whisper.cpp's HTTP server for speech | rejected | it serves Whisper models, not Parakeet; an HTTP stack for one local caller (D-66) |
+| A cloud voice (Google's network voices, ElevenLabs) | rejected | the answers would leave the machine (D-67) |
+| The phone's own Hungarian voice as the main one | rejected | robotic; kept as the fallback when `delve-tts` is busy or away (D-67) |
+| F5-TTS Hungarian, MOSS-TTS-Nano | rejected | lost the blind test: F5 rushes and misreads numbers (and is non-commercial), MOSS was unusable (D-67) |
+| OmniVoice wholly on the GPU | rejected | the audio tokenizer runs out of memory next to the Ornith preset (D-67) |
+| OmniVoice wholly on the CPU | rejected | RTF 10: a sentence takes longer than it lasts (D-67) |
+| Changing the model presets to make room for speech | rejected | the presets stay as they are; speech answers `busy` next to the large ones (D-67) |
+| A voice from a seed, or a real person's recording | rejected | a seed is not the same voice on another version; nobody's voice is cloned (D-67) |
 | Tailscale SSH for the app's terminal | rejected | any app on the phone's VPN could log in; the SSH library does not do its check mode (D-48) |

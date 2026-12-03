@@ -1,0 +1,14 @@
+# k2-fsa/OmniVoice at 3fc979d1cd72492cd679c5ac2611e0d7ac047ba1 (OmniVoice 0.2.1's model, the one
+# measured): the files tts/install.sh copies from the Hugging Face cache, with their sizes
+# (it refuses a snapshot that differs). Path <TAB> bytes.
+README.md	9424
+audio_tokenizer/LICENSE	9171
+audio_tokenizer/README.md	734
+audio_tokenizer/config.json	2531
+audio_tokenizer/model.safetensors	805665628
+audio_tokenizer/preprocessor_config.json	206
+chat_template.jinja	4168
+config.json	2238
+model.safetensors	2450344112
+tokenizer.json	11423986
+tokenizer_config.json	533

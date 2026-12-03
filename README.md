@@ -65,6 +65,7 @@ fixtures that pin the behaviour down.
 | `balaton-water`, `arch-updates`, `watch:*` jobs | `agent` (inside the gateway's scheduler) | – | Hermes cron, `--no-agent` |
 | `delve-backend` | system user `delve` | `127.0.0.1:8700`; tailnet via `tailscale serve` | system unit (`systemd/delve-backend.service`) |
 | `delve-stt` (speech to text, Parakeet on the CPU) | dynamic user, no network | `/run/delve-stt.sock` (root:delve 0660) | system socket unit, the first request starts it (D-66) |
+| `delve-tts` (speech, OmniVoice on the RTX 4070 SUPER) | dynamic user, no network | `/run/delve-tts.sock` (root:delve 0660) | system socket unit, the first request starts it, 15 idle minutes stop it (D-67) |
 | phone client | – | – | planned |
 
 Everything starts from systemd at boot without a graphical login. The gateway waits
@@ -131,6 +132,16 @@ stt/
   CMakeLists.txt            static, CPU-only build against a whisper.cpp checkout
   WHISPER_COMMIT            the whisper.cpp commit it is built and tested with
   fake_parakeet.cpp         a stand-in for the model, for tests/test_delve_stt.py
+tts/
+  delve_tts.py              speech for the backend (D-67): OmniVoice reads a text aloud in
+                            the voice of voices/d06.wav, the language model on the GPU, the
+                            audio tokenizer on the CPU; one JSON line in, one line and the
+                            WAV out, over a unix socket; DELVE_TTS_FAKE=1 for the tests
+  voices/d06.wav, d06.txt   the voice: a designed one (OmniVoice's voice design, "male,
+                            middle-aged, very low pitch"), nobody's recording; its text
+  requirements.lock         the venv exactly as measured (uv pip freeze)
+  model-files.txt           the model's files and sizes (k2-fsa/OmniVoice at the measured revision)
+  install.sh                Python, the venv, the model, the voices, the units (step 25)
 shell/
   delve-term.zsh            zsh hook (preexec / precmd): reports the commands that run
                             longer than 10 s; sourced from the operator's ~/.zshrc
@@ -182,6 +193,8 @@ systemd/
   delve-desk.service        user unit for the desktop agent (graphical session)
   delve-stt.socket, delve-stt.service   speech to text, started by the backend's first
                             request and kept running (D-66)
+  delve-tts.socket, delve-tts.service   speech, started by the backend's first request,
+                            the GPU's NVIDIA nodes allowed, exits after 15 idle minutes (D-67)
   hermes-gateway.override.conf  drop-in for the Hermes-generated gateway unit
   reference/                the generated unit, for reference only (not edited)
 tests/
@@ -474,7 +487,38 @@ This is a record of a working setup, not a turnkey installer. Paths use
     Machine view, add `delve-stt.socket` to `WATCH_UNITS` in `/etc/delve/helper.env`.
     Words the model hears wrong (a name, `llama-server`) are corrected by the backend
     (`/etc/delve/stt-fixes.conf`, see the backend's README, "Speech recognition").
-25. **Reboot without logging in**, connect over SSH, run `ops/post-boot-check.sh`.
+25. **Speech (Delve V3c, D-67):** the backend reads the assistant's answers aloud through
+    `delve-tts` on this machine: OmniVoice (k2-fsa, Apache 2.0) in the voice of
+    `tts/voices/d06.wav` - a voice designed with OmniVoice itself, nobody's recording. The
+    language model runs on the RTX 4070 SUPER (about 1.4 GB, next to the presets; never
+    past the card's free memory minus 1.5 GB for the desktop), the audio tokenizer on the
+    CPU (8 threads, about 4.6 GB of RAM while loaded). The first `load` or `speak` loads it
+    (3-9 s), 15 idle minutes or the backend before it starts `llama-server` unload it. When
+    the model does not fit next to the loaded preset (the large ones), it answers `busy`
+    and the app speaks with the phone's own voice. Its Python lives outside `/home`
+    (the service may not see `/home`); the model is a plain copy of the measured Hugging
+    Face snapshot, so nothing can be fetched while it runs (`USE_HUB_KERNELS=NO`, offline,
+    no network). The first install downloads about 4 GB (torch with CUDA) into root's uv
+    cache:
+    ```sh
+    sudo tts/install.sh --uv "$(command -v uv)" --model ~/.cache/huggingface/hub/models--k2-fsa--OmniVoice/snapshots/3fc979d1cd72492cd679c5ac2611e0d7ac047ba1
+    ```
+    Check it alone first, as the operator (`--say` speaks once into a file, without the
+    socket; the llama-server may run):
+    `/usr/local/lib/delve/tts-venv/bin/python -I -B /usr/local/lib/delve/delve_tts.py --model /usr/local/share/delve-tts/omnivoice --voice /usr/local/share/delve-tts/voices/d06.wav --say "Jó estét, ez a Delve hangja." --out /tmp/d06.wav`,
+    then through the socket as the backend does (backend API 31): `sudo delve tts --health`,
+    `sudo delve tts "Jó estét!" > /tmp/hello.wav`. `journalctl -u delve-tts` says
+    `ready: omnivoice loaded in … ms, …, vram … MiB` once per load and
+    `speak chars=… seconds=… ms=…` per request - never the text. Another voice: a WAV of
+    5-15 s at 24 kHz with its exact text in a `.txt` next to it, under
+    `/usr/local/share/delve-tts/voices/`, and `TTS_VOICE` in a drop-in
+    (`systemctl edit delve-tts.service`). Updating: run `tts/install.sh` again (the venv
+    only with `--rebuild-venv`, after changing `tts/requirements.lock`). If CUDA does not
+    start inside the sandbox (the journal says `no CUDA device is visible`), loosen one
+    setting at a time in a drop-in - `PrivateUsers=no` first, then `SystemCallFilter=` -
+    and note what it took. To see it in the app's Machine view, add `delve-tts.socket` to
+    `WATCH_UNITS` in `/etc/delve/helper.env`.
+26. **Reboot without logging in**, connect over SSH, run `ops/post-boot-check.sh`.
 
 ## Tests
 
@@ -486,6 +530,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
 | `tests/test_delve_stt.py` | CI (stt job) + host | speech to text (D-66), with `delve-stt-fake` (the program with a stand-in for the model): the health answer, WAV at 8 / 16 / 44.1 / 48 kHz mono and stereo reaching the model as 16 kHz samples, the text tidied and in UTF-8, silence as an empty text, the length and size limits (the client still gets its answer), bad request lines, short and long bodies, audio that does not decode, a stalled client, nothing of the text in the log, the idle exit, the socket from systemd (fd 3), refusing to start without a socket or a model |
+| `tests/test_delve_tts.py` | CI + host | speech (D-67), the real program with a tone instead of the model (`DELVE_TTS_FAKE=1`, no torch): the health answer that loads nothing, a WAV whose length follows the text, `load` once, `busy` when the card's free memory is short (the reserve and the need), bad and too long requests, a failed generation costing one answer, a stalled client, requests waiting for a load, nothing of the text in the log, the idle exit, `unload` answering then exiting, the socket from systemd (fd 3), refusing to start without a socket, a model or the voice's text, `--say` into a file |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
 | `tests/test_water_schema.py` | CI + host | `water` payload validator: ranges, types, time window, unknown fields |
 | `tests/test_water_level.py` | CI + host | gauge table parser against the synthetic fixture + 13 malformed variants |
@@ -504,7 +549,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 The offline tests use only the standard library and run from any directory:
 
 ```sh
-for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_smart test_delve_desk test_delve_term test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
+for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_smart test_delve_desk test_delve_term test_delve_tts test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
 ```
 
 `tests/test_delve_stt.py` needs a build with the stand-in model (it skips without one):
@@ -550,6 +595,9 @@ Run after any Hermes, `llama.cpp`, kernel or NVIDIA/CUDA update:
 12. After a Chromium or Playwright update: `tests/test_recipes.py` and
     `tests/test_newstext.py` as the agent user with `~/.hermes/delve-render/venv/bin/python`
     (the live renderer and Google News tests run, not skip).
+13. After an NVIDIA driver or CUDA update: `sudo delve tts --health` and
+    `sudo delve tts "Jó estét!" > /tmp/hello.wav` - the voice still starts CUDA inside its
+    sandbox (`journalctl -u delve-tts`: `ready: omnivoice loaded …`).
 
 ## Measurements
 

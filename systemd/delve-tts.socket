@@ -1,0 +1,16 @@
+# Delve speech synthesis (D-67): the backend (group delve) connects, one request per
+# connection; the first connection starts delve-tts.service, which loads the model with the
+# first `load` or `speak` and exits after 15 idle minutes. Install: tts/install.sh
+# (README step 25), or by hand: /etc/systemd/system/, `systemctl enable --now delve-tts.socket`.
+[Unit]
+Description=Delve speech synthesis socket
+
+[Socket]
+ListenStream=/run/delve-tts.sock
+SocketUser=root
+SocketGroup=delve
+SocketMode=0660
+Accept=no
+
+[Install]
+WantedBy=sockets.target
