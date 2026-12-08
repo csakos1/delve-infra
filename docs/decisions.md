@@ -601,7 +601,9 @@ phone's VPN reaches the tailnet (the reason of D-48); `tailscale serve`'s
 `Tailscale-User-Login` only goes to the journal, as who asked. The backend gives the app
 the waker's address and token while the machine is up (backend API 33); the app keeps
 them for when it is not. No port of the router is opened. The machine's side is settings:
-the wired card's Wake-on-LAN (`magic`, kept by NetworkManager), the board's power options
+the wired card's Wake-on-LAN (`magic`, kept by NetworkManager, and TLP told to leave it
+alone - its default turns it off at every start, and which of the two ran last decided
+whether a boot could be woken), the board's power options
 (ErP off, wake by PCI-E, power on after the power comes back), and an SDDM autologin of
 the operator whose Hyprland session locks itself at once (`bin/delve-autolock` in its
 `exec-once`: hyprlock unless the session is a manual login, `Service=sddm`, so the lock

@@ -169,6 +169,7 @@ etc/
   sudoers.d/agent.template  smartctl whitelist with @DISK_n@ placeholders
   sddm.conf.d/20-delve-autologin.conf.example  the operator's session after a boot,
                             locked by hyprlock (D-69, step 27)
+  tlp.d/50-delve-wol.conf   TLP leaves Wake-on-LAN alone (D-69, step 27)
 llama/
   presets/                  one environment file per model for llama-server.service
 hermes/
@@ -551,7 +552,10 @@ This is a record of a working setup, not a turnkey installer. Paths use
     - **The machine.** The wired card keeps Wake-on-LAN through NetworkManager, and has it
       at once:
       `nmcli connection modify "<the wired connection>" 802-3-ethernet.wake-on-lan magic`,
-      `sudo ethtool -s <iface> wol g`; `ethtool <iface>` says `Wake-on: g`. In the board's
+      `sudo ethtool -s <iface> wol g`; `ethtool <iface>` says `Wake-on: g`. With TLP
+      installed, copy `etc/tlp.d/50-delve-wol.conf` to `/etc/tlp.d/` (TLP turns
+      Wake-on-LAN off at every start unless told not to; `sudo ethtool <iface>` after a
+      reboot still says `g`). In the board's
       setup (ASUS: Advanced → APM Configuration): ErP Ready **Disabled**, Power On By
       PCI-E **Enabled**, Restore AC Power Loss **Power On** (it only acts after the power
       was really gone). After `systemctl poweroff` the card's link light stays on.
