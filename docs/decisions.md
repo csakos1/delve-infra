@@ -560,6 +560,29 @@ the NVIDIA device nodes and executable memory (CUDA), so `PrivateDevices` and
 and Hugging Face is offline with its hub kernels off, so nothing is fetched at run time;
 the venv is the measured one, pinned (`tts/requirements.lock`), and moved on purpose.
 
+## Actions (Delve C4)
+
+**D-68 The app may change the machine in five fixed ways, each a verb of the helper without
+an argument.** `hermes.restart`, `smart.refresh`, `pacman.cache_clean` (with its dry run,
+`pacman.cache_status`) and `host.reboot` are the first verbs besides llama's that do more
+than read, so the list is closed and nothing in a request chooses what runs: no unit name,
+no path, no option. The two cron jobs the app may start now - the update check and the
+water level - need no verb of their own: `agent.cron.run` already runs a job by its id.
+Each verb keeps to the helper's sandbox and asks the managers instead of acting itself:
+the gateway restarts in the agent's own manager without the helper waiting for it (its
+start waits for llama), SMART is `delve-smart.service` started out of turn, and the cache
+is cleaned by `delve-paccache.service` - a oneshot with no capability that may write the
+cache directory and nothing else - because the helper's file system is read-only. The
+reboot is a transient timer of the system manager ten seconds out, so the helper's answer
+and the backend's reach the phone first; asked again before it fires, the first one
+stands. Neither the reboot nor the cleanup starts while pacman holds its lock (`busy`): a
+reboot in the middle of a transaction can leave the system without a kernel. Upgrading
+(`pacman -Syu`) is not among them - it can ask questions, and a new kernel or driver wants
+a reboot -, so it stays with the agent, behind an approval, or with the terminal. Who asked
+for what is the backend's to record (the timeline); the helper's journal keeps the verb.
+`host.status` also reads the CPU's temperature from hwmon (k10temp's Tdie or Tctl,
+coretemp's package), read-only like the rest of it.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -573,6 +596,8 @@ the venv is the measured one, pinned (`tts/requirements.lock`), and moved on pur
 | Tool Search | disabled | +2 rounds, 2× input tokens |
 | Importing Hermes into the backend / custom gateway adapter | rejected | the API server is a stable, versioned contract |
 | Hermes approval-transport plugin | deferred | legacy approval API is verified; revisit if it is removed |
+| `pacman -Syu` as an action of the app | rejected | interactive conflicts, and a new kernel or driver wants a reboot; the agent (approval) or the terminal (D-68) |
+| Writing the package cache from the helper | rejected | its file system is read-only; a oneshot unit that may write the cache alone does it (D-68) |
 | Backend running as `agent` | rejected | would see the agent's secrets |
 | Hermes web toolset (`web_search`/`web_extract`) | deferred | needs an outside provider; `page_fetch` covers reading (D-40); search maybe later via `ddgs` with `web.keyless_fallback: false` |
 | Hermes agent-mode cron / `monitor` for watchers | rejected | model calls outside the backend queue on the single slot (D-38) |

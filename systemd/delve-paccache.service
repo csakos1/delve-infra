@@ -1,0 +1,50 @@
+# Removes old packages from pacman's cache for the privileged helper (D-68): `paccache -rk2`
+# keeps the newest two versions of each package. The helper's sandbox cannot write the
+# cache, so its `pacman.cache_clean` starts this unit and waits for it; nothing else does
+# (no timer, no [Install]). Needs pacman-contrib. The cache is pacman's default one; with
+# another CacheDir in pacman.conf, ReadWritePaths= has to name it.
+# Install: this file -> /etc/systemd/system/, `systemctl daemon-reload`.
+[Unit]
+Description=Delve pacman cache cleanup
+ConditionPathExists=/usr/bin/paccache
+ConditionPathExists=!/var/lib/pacman/db.lck
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/paccache -r -k2 --nocolor
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=120
+MemoryMax=256M
+TasksMax=32
+
+UMask=0022
+# root owns the cache directory: removing a file there needs no capability
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/cache/pacman/pkg
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+IPAddressDeny=any

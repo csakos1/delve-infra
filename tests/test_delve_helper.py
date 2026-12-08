@@ -230,7 +230,7 @@ class Gpus(Base):
 class Host(Base):
     def setUp(self) -> None:
         super().setUp()
-        self._proc = helper.PROC
+        self._proc, self._sys = helper.PROC, helper.SYS
         self.tmp = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"delve-proc-{os.getpid()}")
         os.makedirs(os.path.join(self.tmp, "sys", "kernel", "random"), exist_ok=True)
         for src, dst in (("proc-uptime.txt", "uptime"), ("proc-stat-excerpt.txt", "stat"),
@@ -238,18 +238,66 @@ class Host(Base):
             with open(os.path.join(self.tmp, dst), "w", encoding="ascii") as f:
                 f.write(fixture(src))
         helper.PROC = self.tmp
+        self.sysfs = tempfile.mkdtemp(prefix="delve-sysfs-")
+        self.addCleanup(shutil.rmtree, self.sysfs, True)
+        helper.SYS = self.sysfs
 
     def tearDown(self) -> None:
-        helper.PROC = self._proc
+        helper.PROC, helper.SYS = self._proc, self._sys
         super().tearDown()
+
+    def hwmon(self, n: int, name: str, temps: dict[int, tuple[str | None, str]]) -> None:
+        """/sys/class/hwmon/hwmon<n>: its name, and temp<i>_input (with _label if given)."""
+        d = os.path.join(self.sysfs, "class", "hwmon", f"hwmon{n}")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "name"), "w", encoding="ascii") as f:
+            f.write(name + "\n")
+        for i, (label, value) in temps.items():
+            with open(os.path.join(d, f"temp{i}_input"), "w", encoding="ascii") as f:
+                f.write(value + "\n")
+            if label is not None:
+                with open(os.path.join(d, f"temp{i}_label"), "w", encoding="ascii") as f:
+                    f.write(label + "\n")
+
+    def cpu(self) -> object:
+        r = self.ask('{"verb": "host.status"}')
+        self.assertTrue(r["ok"], r)
+        return r["data"]["cpu_temp_c"]
 
     def test_host_status(self) -> None:
         fake = self.use({})
         r = self.ask('{"verb": "host.status"}')
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["data"], {"uptime_s": 135358, "booted_at": 1792443359,
-                                     "boot_id": "8ea7721c-4790-4a12-a981-b52a87f45566"})
+                                     "boot_id": "8ea7721c-4790-4a12-a981-b52a87f45566",
+                                     "cpu_temp_c": None})
         self.assertEqual(fake.calls, [])  # files only, no command
+
+    def test_cpu_temp_amd(self) -> None:
+        # the disks' and the GPUs' sensors are not the CPU; k10temp's Tctl is, not a CCD
+        self.hwmon(0, "nvme", {1: ("Composite", "38850")})
+        self.hwmon(2, "k10temp", {1: ("Tctl", "54875"), 3: ("Tccd1", "49250")})
+        self.hwmon(4, "amdgpu", {1: ("edge", "41000")})
+        self.assertEqual(self.cpu(), 54.9)
+
+    def test_cpu_temp_die_before_control(self) -> None:
+        self.hwmon(1, "k10temp", {1: ("Tctl", "74000"), 2: ("Tdie", "64000")})
+        self.assertEqual(self.cpu(), 64.0)
+
+    def test_cpu_temp_intel(self) -> None:
+        self.hwmon(3, "coretemp", {2: ("Core 0", "58000"), 1: ("Package id 0", "61000")})
+        self.assertEqual(self.cpu(), 61.0)
+
+    def test_cpu_temp_unlabelled_and_unreadable(self) -> None:
+        self.hwmon(1, "k10temp", {1: (None, "0"), 2: (None, "47125")})
+        self.assertEqual(self.cpu(), 47.1)  # 0 is no reading
+        self.hwmon(1, "k10temp", {1: (None, "x"), 2: (None, "-5")})
+        self.assertIsNone(self.cpu())
+
+    def test_cpu_temp_unknown_sensors(self) -> None:
+        self.hwmon(0, "nvme", {1: ("Composite", "38850")})
+        self.hwmon(1, "acpitz", {1: (None, "27800")})
+        self.assertIsNone(self.cpu())
 
     def test_host_status_without_btime(self) -> None:
         with open(os.path.join(self.tmp, "stat"), "w", encoding="ascii") as f:
@@ -1337,6 +1385,176 @@ class Pacman(Base):
                     '{"verb": "pacman.log", "arg": "5", "file": "/etc/shadow"}'):
             r = self.ask(raw)
             self.assertEqual((r["ok"], r["error"]), (False, "bad_request"), raw)
+
+
+class SeqRun(FakeRun):
+    """FakeRun whose answer for an argv may be a list: one per call, in order."""
+
+    def __call__(self, argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str]:
+        key = tuple(argv)
+        if isinstance(self.answers.get(key), list):
+            queue = self.answers[key]
+            if not queue:
+                raise AssertionError(f"called once too often: {argv}")
+            self.calls.append((list(argv), timeout))
+            code, out, err = queue.pop(0)
+            return subprocess.CompletedProcess(list(argv), code, out, err)
+        return super().__call__(argv, timeout)
+
+
+DRY = ("/usr/bin/paccache", "-d", "-k2", "--nocolor")
+CLEAN = ("/usr/bin/systemctl", "start", "delve-paccache.service")
+SMART_START = ("/usr/bin/systemctl", "start", "--no-block", "delve-smart.service")
+REBOOT = (
+    "/usr/bin/systemd-run", "--unit=delve-reboot", "--on-active=10s",
+    "--timer-property=AccuracySec=1s", "--description=Delve: reboot asked from the app",
+    "--", "/usr/bin/systemctl", "reboot",
+)
+RESTART = ("/usr/bin/systemctl", "--user", "-M", "agent@", "restart", "--no-block", "hermes-gateway")
+# paccache's summary lines (pacman-contrib 1.10), on stderr after an empty line
+DRY_SOME = "\n==> finished dry run: 143 candidates (disk space saved: 2.11 GiB)\n"
+DRY_NONE = "==> no candidate packages found for pruning\n"
+GIB_2_11 = int(2.11 * (1 << 30))
+
+
+class Actions(Base):
+    """The actions (D-68): exact commands, the dry run's numbers, refusals while pacman runs."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._saved = (helper.USER_SOCKET_DIR, helper.PACMAN_LOCK, helper.SMART_FILE)
+        self.tmp = tempfile.mkdtemp(prefix="delve-actions-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        helper.USER_SOCKET_DIR = "/nonexistent/delve-helper-user"  # the -M route: exact argv
+        helper.PACMAN_LOCK = os.path.join(self.tmp, "db.lck")
+        helper.SMART_FILE = os.path.join(self.tmp, "smart.json")
+
+    def tearDown(self) -> None:
+        helper.USER_SOCKET_DIR, helper.PACMAN_LOCK, helper.SMART_FILE = self._saved
+        super().tearDown()
+
+    def use_seq(self, answers: dict) -> SeqRun:
+        fake = SeqRun(answers)
+        helper.RUN = fake
+        return fake
+
+    def pacman_runs(self) -> None:
+        with open(helper.PACMAN_LOCK, "w", encoding="ascii"):
+            pass
+
+    def test_hermes_restart(self) -> None:
+        fake = self.use({
+            RESTART: (0, "", ""),
+            show_argv("agent", "hermes-gateway"): (0, fixture("hermes-show-running.txt"), ""),
+        })
+        r = self.ask('{"verb": "hermes.restart"}')
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["data"]["active_since"], 1792535518)
+        self.assertEqual([c[0][4] for c in fake.calls], ["restart", "show"])
+        self.assertEqual(fake.calls[0][1], helper.CONTROL_TIMEOUT_S)
+
+    def test_hermes_restart_failure(self) -> None:
+        self.use({RESTART: (5, "", "Failed to restart hermes-gateway.service: Unit hermes-gateway.service not found.\n")})
+        r = self.ask('{"verb": "hermes.restart"}')
+        self.assertEqual((r["error"], r["message"]),
+                         ("failed", "Failed to restart hermes-gateway.service: Unit hermes-gateway.service not found."))
+
+    def test_smart_refresh(self) -> None:
+        fake = self.use({SMART_START: (0, "", "")})
+        self.assertEqual(self.ask('{"verb": "smart.refresh"}')["data"], {"started": True, "smart_at": None})
+        with open(helper.SMART_FILE, "w", encoding="utf-8") as f:
+            json.dump({"checked_at": 1796000000, "devices": []}, f)
+        self.assertEqual(self.ask('{"verb": "smart.refresh"}')["data"]["smart_at"], 1796000000)
+        self.assertEqual([c[1] for c in fake.calls], [helper.CONTROL_TIMEOUT_S] * 2)
+
+    def test_smart_refresh_not_installed(self) -> None:
+        self.use({SMART_START: (5, "", "Failed to start delve-smart.service: Unit delve-smart.service not found.\n")})
+        self.assertEqual(self.ask('{"verb": "smart.refresh"}')["error"], "unit_not_found")
+
+    def test_cache_status(self) -> None:
+        for out, err in ((DRY_SOME, ""), ("", DRY_SOME)):  # whichever stream it writes to
+            with self.subTest(out=out, err=err):
+                fake = self.use({DRY: (0, out, err)})
+                r = self.ask('{"verb": "pacman.cache_status"}')
+                self.assertTrue(r["ok"], r)
+                self.assertEqual(r["data"], {"packages": 143, "bytes": GIB_2_11, "keep": 2, "busy": False})
+                self.assertEqual(fake.calls[0][1], helper.PACCACHE_DRY_TIMEOUT_S)
+        self.pacman_runs()
+        self.use({DRY: (0, "", DRY_NONE)})
+        self.assertEqual(self.ask('{"verb": "pacman.cache_status"}')["data"],
+                         {"packages": 0, "bytes": 0, "keep": 2, "busy": True})
+
+    def test_cache_status_nothing_even_with_an_exit_code(self) -> None:
+        self.use({DRY: (1, "", DRY_NONE)})
+        self.assertEqual(self.ask('{"verb": "pacman.cache_status"}')["data"]["packages"], 0)
+
+    def test_paccache_sizes(self) -> None:
+        for text, n, size in (("finished dry run: 1 candidates (disk space saved: 512 KiB)", 1, 512 << 10),
+                              ("finished: 3 packages removed (disk space saved: 0 B)", 3, 0),
+                              ("finished dry run: 9 candidates (disk space saved: 1.5 TiB)", 9, 3 << 39),
+                              ("finished dry run: 2 candidates (disk space saved: 20.25 MiB)", 2, int(20.25 * (1 << 20)))):
+            with self.subTest(text=text):
+                self.assertEqual(helper.parse_paccache(text), {"packages": n, "bytes": size})
+
+    def test_cache_status_errors(self) -> None:
+        self.use({DRY: (0, "==> something new\n", "")})
+        r = self.ask('{"verb": "pacman.cache_status"}')
+        self.assertEqual((r["error"], r["message"]), ("failed", "paccache: unexpected output"))
+        self.use({DRY: (1, "", "==> ERROR: cache directory not readable\n")})
+        r = self.ask('{"verb": "pacman.cache_status"}')
+        self.assertEqual((r["error"], r["message"]), ("failed", "paccache: ==> ERROR: cache directory not readable"))
+
+    def test_cache_clean(self) -> None:
+        fake = self.use_seq({DRY: [(0, "", DRY_SOME), (0, "", DRY_NONE)], CLEAN: (0, "", "")})
+        r = self.ask('{"verb": "pacman.cache_clean"}')
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["data"], {"removed": 143, "bytes": GIB_2_11, "left": 0})
+        self.assertEqual([c[0] for c in fake.calls], [list(DRY), list(CLEAN), list(DRY)])
+        self.assertEqual(fake.calls[1][1], helper.PACCACHE_TIMEOUT_S)
+
+    def test_cache_clean_nothing_to_remove(self) -> None:
+        fake = self.use({DRY: (0, "", DRY_NONE)})
+        self.assertEqual(self.ask('{"verb": "pacman.cache_clean"}')["data"], {"removed": 0, "bytes": 0, "left": 0})
+        self.assertEqual(len(fake.calls), 1)  # the unit is not started
+
+    def test_cache_clean_not_installed(self) -> None:
+        self.use_seq({DRY: [(0, "", DRY_SOME)],
+                      CLEAN: (5, "", "Failed to start delve-paccache.service: Unit delve-paccache.service not found.\n")})
+        self.assertEqual(self.ask('{"verb": "pacman.cache_clean"}')["error"], "unit_not_found")
+
+    def test_reboot(self) -> None:
+        fake = self.use({REBOOT: (0, "", "Running timer as unit: delve-reboot.timer\nWill run service as unit: delve-reboot.service\n")})
+        r = self.ask('{"verb": "host.reboot"}')
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["data"], {"in_s": 10, "already": False})
+        self.assertEqual(fake.calls[0][1], helper.CONTROL_TIMEOUT_S)
+
+    def test_reboot_asked_twice(self) -> None:
+        self.use({REBOOT: (1, "", "Failed to start transient timer unit: Unit delve-reboot.timer was already loaded or has a fragment file.\n")})
+        self.assertEqual(self.ask('{"verb": "host.reboot"}')["data"], {"in_s": None, "already": True})
+
+    def test_reboot_failure(self) -> None:
+        self.use({REBOOT: (1, "", "Failed to connect to bus: Permission denied\n")})
+        r = self.ask('{"verb": "host.reboot"}')
+        self.assertEqual((r["error"], r["message"]), ("failed", "Failed to connect to bus: Permission denied"))
+
+    def test_nothing_while_pacman_runs(self) -> None:
+        self.pacman_runs()
+        fake = self.use({})
+        for verb in ("host.reboot", "pacman.cache_clean"):
+            with self.subTest(verb=verb):
+                r = self.ask(json.dumps({"verb": verb}))
+                self.assertEqual((r["ok"], r["error"]), (False, "busy"))
+        self.assertEqual(fake.calls, [])
+
+    def test_no_arguments(self) -> None:
+        fake = self.use({})
+        for verb in ("hermes.restart", "smart.refresh", "pacman.cache_status", "pacman.cache_clean", "host.reboot"):
+            for raw in (json.dumps({"verb": verb, "arg": "now"}), json.dumps({"verb": verb, "force": True})):
+                with self.subTest(raw=raw):
+                    r = self.ask(raw)
+                    self.assertEqual((r["ok"], r["error"]), (False, "bad_request"))
+        self.assertEqual(fake.calls, [])
 
 
 if __name__ == "__main__":

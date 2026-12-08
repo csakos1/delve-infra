@@ -334,6 +334,19 @@ This is a record of a working setup, not a turnkey installer. Paths use
     sudo systemctl daemon-reload && sudo systemctl enable --now delve-smart.timer
     sudo systemctl start delve-smart.service && python3 -m json.tool /run/delve-smart/smart.json | head -40
     ```
+
+    **Actions (Delve C4, D-68):** five verbs without an argument change the machine -
+    `hermes.restart` (the gateway, not waited for), `smart.refresh` (`delve-smart.service`
+    out of turn), `pacman.cache_status` (a dry run of `paccache -rk2`: how many packages,
+    how many bytes) and `pacman.cache_clean` (the same for real, in
+    `delve-paccache.service`: the helper cannot write the cache), and `host.reboot` (ten
+    seconds later, through the transient `delve-reboot.timer`); the last two say `busy`
+    while pacman runs. `host.status` also has the CPU's temperature. Needs pacman-contrib:
+    ```sh
+    sudo install -D -m 0755 bin/delve-helper /usr/local/lib/delve/delve-helper
+    sudo install -m 0644 systemd/delve-paccache.service /etc/systemd/system/ && sudo systemctl daemon-reload
+    sudo delve helper pacman.cache_status && sudo delve helper host.status
+    ```
     Each request is one `delve-helper@….service` instance; its journal line is
     `verb=… result=… ms=…` (`journalctl -u 'delve-helper@*' -n 20`). If a verb fails with
     `permission denied` / `Operation not permitted`, run the same request without the
@@ -525,7 +538,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | Test | Where | What it proves |
 |---|---|---|
 | `tests/test_agentcards.py` | CI + host | plugin tool: validation, event building, JSONL store (temp dir) |
-| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it; the machine's state (D-63): failed and watched units per scope, the journal's errors grouped, which unit's journal may be read, `disk.status` on a made-up `/proc` and `/sys`; package transactions (D-65): `pacman.log` on a hand-written log, what is left out, the bounds of the answer |
+| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it; the machine's state (D-63): failed and watched units per scope, the journal's errors grouped, which unit's journal may be read, `disk.status` on a made-up `/proc` and `/sys`; package transactions (D-65): `pacman.log` on a hand-written log, what is left out, the bounds of the answer; the actions (D-68): exact commands, the dry run's numbers, the refusals while pacman runs, the CPU's sensor on a made-up `/sys` |
 | `tests/test_delve_smart.py` | CI + host | SMART summary (D-64): the scan, an NVMe and an ATA document, a disk that cannot be opened, a sleeping disk keeping its last values, no serial number in the file |
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |

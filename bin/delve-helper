@@ -12,6 +12,7 @@ through here, as fixed verbs:
     llama.select <preset>
     units.status  journal.errors  disk.status  journal.tail <scope:unit>
     pacman.log <unix time>
+    hermes.restart  smart.refresh  pacman.cache_status  pacman.cache_clean  host.reboot
 
 Request:  one JSON line  {"verb": "<verb>"}                       (at most 1 KiB)
           or, for the verbs that take one, {"verb": "<verb>", "arg": "<job id or preset>"}
@@ -23,7 +24,7 @@ Response: one JSON line  {"ok": true, "verb": "<verb>", "data": {...}}
                      or  {"ok": false, "error": "<code>", "message": "<text>"}
 
 Error codes: bad_request, unknown_verb, unit_not_found, unknown_model, model_not_usable,
-failed, timeout.
+busy, failed, timeout.
 
 Model presets: one systemd environment file per model in the llama user's
 `~/.config/delve/llama/<preset>.env` (see `llama/presets/`); `active.env` there is a
@@ -53,6 +54,15 @@ and gives the transactions that started after the given time - when, how they en
 command pacman logged before them, the packages with their versions, and how many
 warnings and `.pacnew` files there were. Scriptlet output and the hooks' lines are not
 passed on. A transaction that is still running is left for the next call.
+
+Actions (D-68), the only verbs besides llama's that change the machine, none with an
+argument: hermes.restart restarts the agent's gateway without waiting for it (its start
+waits for llama); smart.refresh starts delve-smart.service out of turn; pacman.cache_status
+is a dry run of `paccache -rk2` (how many packages, how many bytes), pacman.cache_clean
+runs it in delve-paccache.service, as this sandbox cannot write the cache; host.reboot
+reboots the machine ten seconds later through a transient timer of the system manager, so
+the answer still leaves. The last two are refused while pacman holds its lock (`busy`).
+host.status also gives the CPU's temperature, from hwmon.
 
 The user managers (D-62): what this helper asks of the llama user's and the agent's
 systemd it sends to that user's side, `delve-helper-user@<user>.socket` - this same file
@@ -591,7 +601,35 @@ def host_status() -> dict[str, Any]:
     boot_id = _read("sys/kernel/random/boot_id").strip()
     if not re.fullmatch(r"[0-9a-f-]{36}", boot_id):
         raise HelperError("failed", "boot_id: unexpected content")
-    return {"uptime_s": int(uptime), "booted_at": booted_at, "boot_id": boot_id}
+    return {"uptime_s": int(uptime), "booted_at": booted_at, "boot_id": boot_id,
+            "cpu_temp_c": cpu_temp()}
+
+
+# the CPU's own sensor drivers, and the input that is the package's (or the die's) reading
+CPU_SENSORS = ("k10temp", "zenpower", "coretemp", "cpu_thermal")
+CPU_LABELS = ("Tdie", "Tctl", "Package id 0")
+_TEMP_INPUT = re.compile(r"temp([0-9]{1,2})_input")
+
+
+def cpu_temp() -> float | None:
+    """The CPU's temperature in °C from hwmon - k10temp's Tdie or Tctl, coretemp's package;
+    None when the machine has none of the known sensors (it is not an error)."""
+    for h in _sys_list("class", "hwmon"):
+        if _sys_text("class", "hwmon", h, "name") not in CPU_SENSORS:
+            continue
+        inputs = [f for f in _sys_list("class", "hwmon", h) if _TEMP_INPUT.fullmatch(f)]
+
+        def rank(f: str, h: str = h) -> tuple[int, int]:
+            label = _sys_text("class", "hwmon", h, f.replace("_input", "_label"))
+            first = CPU_LABELS.index(label) if label in CPU_LABELS else len(CPU_LABELS)
+            m = _TEMP_INPUT.fullmatch(f)
+            return first, int(m.group(1)) if m else 0
+
+        for f in sorted(inputs, key=rank):
+            milli = _sys_int("class", "hwmon", h, f)
+            if milli is not None and 0 < milli < 150_000:
+                return round(milli / 1000, 1)
+    return None
 
 
 # --- agent cron incidents -------------------------------------------------------------
@@ -1497,6 +1535,119 @@ def pacman_log(arg: str) -> dict[str, Any]:
     return {"since": since, "running": running, "truncated": truncated, "transactions": rows}
 
 
+# --- actions (D-68) -------------------------------------------------------------------
+
+SMART_UNIT = "delve-smart.service"
+PACCACHE_UNIT = "delve-paccache.service"
+PACCACHE = "/usr/bin/paccache"
+PACCACHE_KEEP = 2  # versions of each package that stay (`-k2`); the unit runs the same
+PACCACHE_DRY_TIMEOUT_S = 8
+PACCACHE_TIMEOUT_S = 25  # the unit's run; the helper itself has 40 s
+PACMAN_LOCK = "/var/lib/pacman/db.lck"  # replaced in tests
+REBOOT_UNIT = "delve-reboot"
+REBOOT_IN_S = 10  # the helper's answer and the backend's still leave before it
+_PAC_NONE = "no candidate packages found"
+_PAC_COUNT = re.compile(r"finished(?: dry run)?: ([0-9]{1,7}) (?:candidates|packages removed)")
+_PAC_SIZE = re.compile(r"disk space saved: ([0-9]{1,9}(?:\.[0-9]{1,4})?) (B|KiB|MiB|GiB|TiB)\)")
+SIZE_UNITS = {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
+
+
+def _pacman_busy() -> bool:
+    return os.path.exists(PACMAN_LOCK)
+
+
+def parse_paccache(text: str) -> dict[str, int]:
+    """paccache's summary -> packages and bytes (`2.11 GiB` is as exact as it gets)."""
+    if _PAC_NONE in text:
+        return {"packages": 0, "bytes": 0}
+    count, size = _PAC_COUNT.search(text), _PAC_SIZE.search(text)
+    if count is None or size is None:
+        raise HelperError("failed", "paccache: unexpected output")
+    return {
+        "packages": int(count.group(1)),
+        "bytes": int(float(size.group(1)) * SIZE_UNITS[size.group(2)]),
+    }
+
+
+def pacman_cache_status() -> dict[str, Any]:
+    """What `paccache -rk2` would remove now: a dry run, nothing is touched."""
+    p = RUN([PACCACHE, "-d", f"-k{PACCACHE_KEEP}", "--nocolor"], PACCACHE_DRY_TIMEOUT_S)
+    text = p.stdout + "\n" + p.stderr
+    if p.returncode != 0 and _PAC_NONE not in text:
+        msg = _first_line(p.stderr) or _first_line(p.stdout) or f"exit {p.returncode}"
+        raise HelperError("failed", f"paccache: {msg}")
+    return {**parse_paccache(text), "keep": PACCACHE_KEEP, "busy": _pacman_busy()}
+
+
+def pacman_cache_clean() -> dict[str, Any]:
+    """Removes what the dry run names, in delve-paccache.service, and tells what it freed."""
+    if _pacman_busy():
+        raise HelperError("busy", "pacman is running")
+    before = pacman_cache_status()
+    if before["packages"] == 0:
+        return {"removed": 0, "bytes": 0, "left": 0}
+    p = RUN([SYSTEMCTL, "start", PACCACHE_UNIT], PACCACHE_TIMEOUT_S)
+    if p.returncode != 0:
+        msg = _first_line(p.stderr) or f"systemctl exit {p.returncode}"
+        if "not found" in msg.lower():
+            raise HelperError("unit_not_found", f"{PACCACHE_UNIT} is not installed")
+        raise HelperError("failed", msg)
+    after = pacman_cache_status()
+    return {
+        "removed": max(0, before["packages"] - after["packages"]),
+        "bytes": max(0, before["bytes"] - after["bytes"]),
+        "left": after["packages"],
+    }
+
+
+def hermes_restart(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Restarts the gateway without waiting: its start waits up to two minutes for llama."""
+    cfg = settings(env)
+    user, unit = cfg["agent_user"], cfg["hermes_unit"]
+    p = _as_user(user, [SYSTEMCTL, "--user", "restart", "--no-block", unit], CONTROL_TIMEOUT_S)
+    if p.returncode != 0:
+        raise HelperError("failed", _first_line(p.stderr) or f"systemctl exit {p.returncode}")
+    return _show(user, unit)
+
+
+def smart_refresh() -> dict[str, Any]:
+    """Starts delve-smart.service now; disk.status's `smart_at` moves past the one returned
+    here when it has run (seconds per disk)."""
+    smart_at, _ = smart_summary()
+    p = RUN([SYSTEMCTL, "start", "--no-block", SMART_UNIT], CONTROL_TIMEOUT_S)
+    if p.returncode != 0:
+        msg = _first_line(p.stderr) or f"systemctl exit {p.returncode}"
+        if "not found" in msg.lower():
+            raise HelperError("unit_not_found", f"{SMART_UNIT} is not installed")
+        raise HelperError("failed", msg)
+    return {"started": True, "smart_at": smart_at}
+
+
+def host_reboot() -> dict[str, Any]:
+    """Reboots REBOOT_IN_S from now through a transient timer (`delve-reboot.timer`); asked
+    again before it fires, the first one stands. Never while pacman holds its lock: a
+    reboot in the middle of a transaction can leave the system without a kernel."""
+    if _pacman_busy():
+        raise HelperError("busy", "pacman is running")
+    argv = [
+        SYSTEMD_RUN,
+        f"--unit={REBOOT_UNIT}",
+        f"--on-active={REBOOT_IN_S}s",
+        "--timer-property=AccuracySec=1s",
+        "--description=Delve: reboot asked from the app",
+        "--",
+        SYSTEMCTL,
+        "reboot",
+    ]
+    p = RUN(argv, CONTROL_TIMEOUT_S)
+    if p.returncode != 0:
+        msg = _first_line(p.stderr) or f"systemd-run exit {p.returncode}"
+        if "already" in msg.lower():
+            return {"in_s": None, "already": True}
+        raise HelperError("failed", msg)
+    return {"in_s": REBOOT_IN_S, "already": False}
+
+
 # --- dispatch -----------------------------------------------------------------------
 
 
@@ -1525,6 +1676,16 @@ def handle(verb: str, env: dict[str, str] | None = None, arg: str | None = None)
         return disk_status()
     if verb == "pacman.log":
         return pacman_log(arg or "")
+    if verb == "hermes.restart":
+        return hermes_restart(env)
+    if verb == "smart.refresh":
+        return smart_refresh()
+    if verb == "pacman.cache_status":
+        return pacman_cache_status()
+    if verb == "pacman.cache_clean":
+        return pacman_cache_clean()
+    if verb == "host.reboot":
+        return host_reboot()
     cfg = settings(env)
     if verb == "llama.status":
         return _show(cfg["llama_user"], cfg["llama_unit"])
@@ -1556,6 +1717,11 @@ VERBS = (
     "journal.tail",
     "disk.status",
     "pacman.log",
+    "hermes.restart",
+    "smart.refresh",
+    "pacman.cache_status",
+    "pacman.cache_clean",
+    "host.reboot",
 )
 ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run")
 # verb -> (what its one argument must look like, how the error names it)
