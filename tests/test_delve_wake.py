@@ -1,6 +1,7 @@
 """wake/delve-wake offline tests (D-69): the MAC and the magic packet, the settings and
-their refusals, and the HTTP side on the loopback - the token, a wake, a repeated one, a
-failed send, who asked, bad requests - with a recording sender instead of the network.
+their refusals, the follow-ups after a wake (sent, stopped by the next wake, a failed one),
+and the HTTP side on the loopback - the token, a wake, a repeated one, a failed send, who
+asked, bad requests - with a recording sender instead of the network.
 
 No Raspberry Pi, Tailscale or LAN needed. Exit 0 = all OK.
 """
@@ -37,6 +38,7 @@ ENV = {
     "DELVE_WAKE_BROADCAST": "192.0.2.255, 255.255.255.255",
     "DELVE_WAKE_BIND": "127.0.0.1:0",
     "DELVE_WAKE_NAME": "the computer",
+    "DELVE_WAKE_FOLLOW_UPS": "",  # none here; FollowUpTest has its own
 }
 
 
@@ -99,6 +101,16 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.port, 9)
         self.assertEqual((cfg.host, cfg.bind_port), ("127.0.0.1", 8790))
         self.assertEqual(cfg.name, "the computer")
+        self.assertEqual(cfg.follow_ups, (20.0, 60.0, 120.0))
+        self.assertIn("follow_ups=20,60,120", cfg.describe())
+
+    def test_follow_ups(self) -> None:
+        env = {**ENV, "DELVE_WAKE_BIND": "127.0.0.1:8790"}
+        for given, kept in (("", ()), (" ", ()), ("5, 30", (5.0, 30.0)), ("0.5", (0.5,))):
+            with self.subTest(given=given):
+                cfg = wake.load_config({**env, "DELVE_WAKE_FOLLOW_UPS": given})
+                self.assertEqual(cfg.follow_ups, kept)
+        self.assertIn("follow_ups=none", wake.load_config(env).describe())
 
     def test_values(self) -> None:
         env = {**ENV, "DELVE_WAKE_PORT": "7", "DELVE_WAKE_BIND": "127.0.0.2:8791"}
@@ -138,6 +150,13 @@ class ConfigTest(unittest.TestCase):
             "bind port 70000": {"DELVE_WAKE_BIND": "127.0.0.1:70000"},
             "name too long": {"DELVE_WAKE_NAME": "x" * 61},
             "name with a newline": {"DELVE_WAKE_NAME": "a\nb"},
+            "follow-up text": {"DELVE_WAKE_FOLLOW_UPS": "soon"},
+            "follow-up zero": {"DELVE_WAKE_FOLLOW_UPS": "0"},
+            "follow-up negative": {"DELVE_WAKE_FOLLOW_UPS": "-5"},
+            "follow-up too late": {"DELVE_WAKE_FOLLOW_UPS": "601"},
+            "follow-ups not growing": {"DELVE_WAKE_FOLLOW_UPS": "60,20"},
+            "follow-ups twice the same": {"DELVE_WAKE_FOLLOW_UPS": "20,20"},
+            "six follow-ups": {"DELVE_WAKE_FOLLOW_UPS": "1,2,3,4,5,6"},
         }
         for what, change in cases.items():
             with self.subTest(what), self.assertRaises(wake.ConfigError):
@@ -208,6 +227,93 @@ class WakerTest(unittest.TestCase):
         self.assertIsNone(wake.clean_by(""))
         self.assertEqual(wake.clean_by('a\x1b[31m"b\\c\nd'), "a[31mbcd")
         self.assertEqual(len(wake.clean_by("x" * 500) or ""), 100)
+
+
+class FollowUpTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sent = Recorder()
+        self.clock = Clock()
+        self.cfg = wake.load_config(
+            {**ENV, "DELVE_WAKE_FOLLOW_UPS": "0.05,0.1"}, allow_any_port=True
+        )
+        self.waker = wake.Waker(self.cfg, self.sent, self.clock, lambda _s: None)
+        self._err = redirect_stderr(io.StringIO())
+        self.log = self._err.__enter__()
+
+    def tearDown(self) -> None:
+        self.waker.stop()
+        self._err.__exit__(None, None, None)
+
+    def join(self, thread: threading.Thread | None) -> None:
+        assert thread is not None
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+
+    def test_sent_after_the_wake(self) -> None:
+        body = self.waker.wake("operator@example.com")
+        self.assertEqual(body["follow_ups"], [0.05, 0.1])
+        self.assertEqual(len(self.sent.calls), 3)  # the answer does not wait for them
+        self.join(self.waker.follow_thread)
+        self.assertEqual(len(self.sent.calls), 5)
+        packet = wake.magic_packet(self.cfg.mac)
+        self.assertEqual(self.sent.calls[-1], (packet, ("192.0.2.255", "255.255.255.255"), 9))
+        self.assertIn("follow-up 1/2 after 0.05 s", self.log.getvalue())
+        self.assertIn("follow-up 2/2 after 0.1 s", self.log.getvalue())
+
+    def test_a_new_wake_stops_the_old_ones(self) -> None:
+        slow = wake.load_config({**ENV, "DELVE_WAKE_FOLLOW_UPS": "0.3,0.6"}, allow_any_port=True)
+        waker = wake.Waker(slow, self.sent, self.clock, lambda _s: None)
+        try:
+            waker.wake(None)
+            first = waker.follow_thread
+            self.clock.now += 11  # past the repeat window
+            waker.wake(None)
+            second = waker.follow_thread
+            self.assertIsNot(first, second)
+            self.join(first)
+            self.join(second)
+        finally:
+            waker.stop()
+        self.assertEqual(len(self.sent.calls), 3 + 3 + 2)  # only the second wake's
+
+    def test_a_repeat_starts_none(self) -> None:
+        self.waker.wake(None)
+        first = self.waker.follow_thread
+        self.clock.now += 2
+        self.assertTrue(self.waker.wake(None)["repeated"])
+        self.assertIs(self.waker.follow_thread, first)
+        self.join(first)
+        self.assertEqual(len(self.sent.calls), 5)
+
+    def test_a_failed_one_is_logged_and_the_next_still_goes(self) -> None:
+        calls = 0
+
+        def flaky(packet: bytes, addresses: Sequence[str], port: int) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                raise OSError(101, "Network is unreachable")
+
+        waker = wake.Waker(self.cfg, flaky, self.clock, lambda _s: None)
+        waker.wake(None)
+        self.join(waker.follow_thread)
+        self.assertEqual(calls, 5)
+        self.assertIn("follow-up 1/2 failed: Network is unreachable", self.log.getvalue())
+        self.assertIn("follow-up 2/2 after 0.1 s", self.log.getvalue())
+
+    def test_stop(self) -> None:
+        slow = wake.load_config({**ENV, "DELVE_WAKE_FOLLOW_UPS": "0.5"}, allow_any_port=True)
+        waker = wake.Waker(slow, self.sent, self.clock, lambda _s: None)
+        waker.wake(None)
+        waker.stop()
+        self.join(waker.follow_thread)
+        self.assertEqual(len(self.sent.calls), 3)
+
+    def test_none_configured(self) -> None:
+        cfg = wake.load_config(ENV, allow_any_port=True)
+        waker = wake.Waker(cfg, self.sent, self.clock, lambda _s: None)
+        self.assertEqual(waker.wake(None)["follow_ups"], [])
+        self.assertIsNone(waker.follow_thread)
 
 
 class HttpTest(unittest.TestCase):
@@ -281,6 +387,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["packets"], 6)
         self.assertFalse(body["repeated"])
+        self.assertEqual(body["follow_ups"], [])
         self.assertEqual(len(self.sent.calls), 3)
         status, state, _ = self.request("GET", "/api/v1/wake?x=1")
         self.assertEqual(state["last_wake_at"], body["sent_at"])
@@ -355,7 +462,8 @@ class MainTest(unittest.TestCase):
 
     def test_send_once(self) -> None:
         sent = Recorder()
-        env = {**ENV, "DELVE_WAKE_BIND": "127.0.0.1:8790"}
+        # the default follow-ups are dropped: the command line ends at once
+        env = {**ENV, "DELVE_WAKE_BIND": "127.0.0.1:8790", "DELVE_WAKE_FOLLOW_UPS": "1"}
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
             self.assertEqual(wake.main(["--send"], env, sent), 0)
         self.assertEqual(len(sent.calls), 3)

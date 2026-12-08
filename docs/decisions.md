@@ -591,17 +591,22 @@ link-layer broadcast that routers do not forward - so a Raspberry Pi wired to th
 sends it: `delve-wake`, one stdlib Python file under a hardened unit with no capability,
 listening on the loopback and reached over the tailnet only through `tailscale serve`
 (HTTPS, like the backend). It has one action - three magic packets to the machine's MAC,
-on the broadcast addresses it was given, not again within ten seconds - and no argument a
-request could choose. Its own bearer token, not the tailnet identity alone: any app on the
+on the broadcast addresses it was given, not again within ten seconds, and one more round
+20, 60 and 120 s later - and no argument a request could choose. The follow-ups are there
+because the app offers Wake as soon as the backend stops, early in a shutdown, and a
+machine still shutting down drops the packets (the first test from the phone, pressed
+right after the power-off, was lost so); a running machine ignores them, and the one
+machine they start again is one powered off on purpose within two minutes of a wake. Its own bearer token, not the tailnet identity alone: any app on the
 phone's VPN reaches the tailnet (the reason of D-48); `tailscale serve`'s
 `Tailscale-User-Login` only goes to the journal, as who asked. The backend gives the app
 the waker's address and token while the machine is up (backend API 33); the app keeps
 them for when it is not. No port of the router is opened. The machine's side is settings:
 the wired card's Wake-on-LAN (`magic`, kept by NetworkManager), the board's power options
 (ErP off, wake by PCI-E, power on after the power comes back), and an SDDM autologin of
-the operator whose Hyprland session locks itself with hyprlock as its first `exec-once` -
-the services never needed a login (D-20), the remote desktop does, because wayvnc runs in
-the session. The login keyring stays locked after an autologin; what keeps a secret there
+the operator whose Hyprland session locks itself at once (`bin/delve-autolock` in its
+`exec-once`: hyprlock unless the session is a manual login, `Service=sddm`, so the lock
+fails closed) - the services never needed a login (D-20), the remote desktop does,
+because wayvnc runs in the session. The login keyring stays locked after an autologin; what keeps a secret there
 asks once the session is unlocked. A machine that hangs is not woken: there is no
 watchdog for now.
 

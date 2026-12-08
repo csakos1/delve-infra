@@ -1,0 +1,10 @@
+#!/bin/sh
+# W1 (D-69): a Hyprland session started by SDDM's autologin locks itself at once;
+# a manual login (Service=sddm) does not. Anything unclear: lock.
+# Install: ~/.local/bin/delve-autolock (0755), and in the Hyprland user config
+#   exec-once = ~/.local/bin/delve-autolock
+# A script rather than an inline exec-once: Hyprland's config would read `$` and `#`.
+s=$(loginctl show-user "$(id -un)" -p Display --value 2>/dev/null)
+svc=$(loginctl show-session "$s" -p Service --value 2>/dev/null)
+[ "$svc" = sddm ] && exit 0
+exec hyprlock --immediate-render --no-fade-in

@@ -12,9 +12,14 @@ from inside the LAN; no port of the router is opened.
     POST /api/v1/wake     {"sent_at", "packets", "repeated", "name"}        (token)
 
 A POST sends three magic packets 0.2 s apart to every configured broadcast address
-(UDP 9). Asked again within ten seconds it sends nothing and answers the previous one
-with `repeated: true`. Who asked is the `Tailscale-User-Login` header that `tailscale
-serve` sets (it strips one a client sends); it is written to the journal, never the token.
+(UDP 9), and one more round 20, 60 and 120 seconds later: a machine that is still shutting
+down when Wake is pressed ignores the packets, and the app offers Wake as soon as the
+backend stops - early in the shutdown. A machine that is already up ignores them too; the
+one case they matter is a machine powered off on purpose within two minutes of a wake,
+which they start again. Asked again within ten seconds it sends nothing and answers the
+previous one with `repeated: true`; a later ask starts the follow-ups over. Who asked is
+the `Tailscale-User-Login` header that `tailscale serve` sets (it strips one a client
+sends); it is written to the journal, never the token.
 
 Configuration, from the environment (`/etc/delve-wake/wake.env`, 0600):
 
@@ -24,14 +29,17 @@ Configuration, from the environment (`/etc/delve-wake/wake.env`, 0600):
     DELVE_WAKE_PORT       the UDP port of the magic packet (9)
     DELVE_WAKE_BIND       host:port to listen on, a loopback address (127.0.0.1:8790)
     DELVE_WAKE_NAME       what the app calls the machine (the computer)
+    DELVE_WAKE_FOLLOW_UPS seconds after a wake to send once more (20,60,120; empty: none)
 
 `--check` validates the configuration and prints it without the token; `--send` sends the
-packets once from the command line and exits. Only the standard library is used.
+packets once from the command line and exits (no follow-ups). Only the standard library
+is used.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hmac
 import ipaddress
 import json
@@ -53,6 +61,9 @@ HEALTH_PATH = "/health"
 ROUNDS = 3
 ROUND_GAP_S = 0.2
 REPEAT_WINDOW_S = 10.0
+FOLLOW_UPS_S = (20.0, 60.0, 120.0)
+MAX_FOLLOW_UPS = 5
+MAX_FOLLOW_UP_S = 600.0
 MAX_BODY = 1024
 REQUEST_TIMEOUT_S = 10
 MIN_TOKEN_LEN = 32
@@ -77,12 +88,15 @@ class Config:
     host: str
     bind_port: int
     name: str
+    follow_ups: tuple[float, ...] = FOLLOW_UPS_S
 
     def describe(self) -> str:
         mac = ":".join(f"{b:02x}" for b in self.mac)
+        follow = ",".join(f"{s:g}" for s in self.follow_ups) or "none"
         return (
             f"name={self.name!r} mac={mac} broadcast={','.join(self.broadcasts)} "
-            f"udp={self.port} listen={self.host}:{self.bind_port} token=set"
+            f"udp={self.port} listen={self.host}:{self.bind_port} follow_ups={follow} "
+            "token=set"
         )
 
 
@@ -124,6 +138,24 @@ def _broadcasts(text: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _follow_ups(text: str) -> tuple[float, ...]:
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if len(parts) > MAX_FOLLOW_UPS:
+        raise ConfigError(f"DELVE_WAKE_FOLLOW_UPS: at most {MAX_FOLLOW_UPS} values")
+    out: list[float] = []
+    for part in parts:
+        try:
+            value = float(part)
+        except ValueError:
+            raise ConfigError(f"DELVE_WAKE_FOLLOW_UPS: {part!r} is not a number") from None
+        if not 0 < value <= MAX_FOLLOW_UP_S:
+            raise ConfigError(f"DELVE_WAKE_FOLLOW_UPS: {part} is not in (0, {MAX_FOLLOW_UP_S:g}]")
+        if out and value <= out[-1]:
+            raise ConfigError("DELVE_WAKE_FOLLOW_UPS: the values must grow")
+        out.append(value)
+    return tuple(out)
+
+
 def _port(text: str, what: str, *, allow_zero: bool = False) -> int:
     try:
         port = int(text)
@@ -155,6 +187,7 @@ def load_config(env: Mapping[str, str], *, allow_any_port: bool = False) -> Conf
     name = env.get("DELVE_WAKE_NAME", "the computer").strip() or "the computer"
     if len(name) > 60 or not name.isprintable():
         raise ConfigError("DELVE_WAKE_NAME is too long or not printable")
+    follow_ups = env.get("DELVE_WAKE_FOLLOW_UPS")
     return Config(
         token=token,
         mac=mac,
@@ -163,6 +196,7 @@ def load_config(env: Mapping[str, str], *, allow_any_port: bool = False) -> Conf
         host=str(bind_host),
         bind_port=_port(bind_port, "DELVE_WAKE_BIND", allow_zero=allow_any_port),
         name=name,
+        follow_ups=FOLLOW_UPS_S if follow_ups is None else _follow_ups(follow_ups),
     )
 
 
@@ -196,7 +230,9 @@ def log(line: str) -> None:
 
 
 class Waker:
-    """The state between requests: the last send. One send at a time."""
+    """The state between requests: the last send, and the follow-ups of the last wake
+    (a thread that sends once more after each of `config.follow_ups`). One send at a
+    time; a new wake stops the follow-ups of the one before."""
 
     def __init__(
         self,
@@ -213,6 +249,8 @@ class Waker:
         self._packet = magic_packet(config.mac)
         self.last_at: float | None = None
         self.last_by: str | None = None
+        self._cancel: threading.Event | None = None
+        self.follow_thread: threading.Thread | None = None
 
     def state(self) -> dict[str, Any]:
         with self._lock:
@@ -238,6 +276,7 @@ class Waker:
                 self._send(self._packet, self.config.broadcasts, self.config.port)
             self.last_at, self.last_by = now, by
             sent = ROUNDS * len(self.config.broadcasts)
+            self._start_follow_ups()
         log(
             f"wake: {sent} packets to {','.join(self.config.broadcasts)}:{self.config.port}"
             f" by {by or 'unknown'}"
@@ -247,7 +286,41 @@ class Waker:
             "sent_at": _iso(now),
             "packets": sent,
             "repeated": False,
+            "follow_ups": [int(s) if s == int(s) else s for s in self.config.follow_ups],
         }
+
+    def _start_follow_ups(self) -> None:
+        if self._cancel is not None:
+            self._cancel.set()
+            self._cancel = None
+        if not self.config.follow_ups:
+            return
+        cancel = threading.Event()
+        self._cancel = cancel
+        self.follow_thread = threading.Thread(
+            target=self._follow, args=(cancel,), name="wake-follow-ups", daemon=True
+        )
+        self.follow_thread.start()
+
+    def _follow(self, cancel: threading.Event) -> None:
+        start = time.monotonic()
+        delays = self.config.follow_ups
+        for n, delay in enumerate(delays, 1):
+            if cancel.wait(max(0.0, start + delay - time.monotonic())):
+                return
+            try:
+                self._send(self._packet, self.config.broadcasts, self.config.port)
+            except OSError as exc:
+                log(f"wake: follow-up {n}/{len(delays)} failed: {exc.strerror or exc}")
+                continue
+            log(f"wake: follow-up {n}/{len(delays)} after {delay:g} s")
+
+    def stop(self) -> None:
+        """Stops the follow-ups (the process is ending, or a test is)."""
+        with self._lock:
+            if self._cancel is not None:
+                self._cancel.set()
+                self._cancel = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -374,6 +447,8 @@ def main(
     if args.check:
         print(config.describe())
         return 0
+    if args.send:
+        config = dataclasses.replace(config, follow_ups=())  # the process ends at once
     waker = Waker(config, sender)
     if args.send:
         try:

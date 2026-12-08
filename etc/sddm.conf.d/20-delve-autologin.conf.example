@@ -1,8 +1,8 @@
 # Autologin, for using the machine from afar (D-69): after a boot - a reboot from the app,
 # a wake from the waking device, the power coming back - the operator's Hyprland session
-# starts by itself, so wayvnc (started by Hyprland) is there to connect to. The session's
-# first exec-once is hyprlock: the screen is locked before anyone sees it, and it is
-# unlocked over VNC with the operator's password (or `pkill -USR1 hyprlock` over SSH).
+# starts by itself, so wayvnc (started by Hyprland) is there to connect to. The session
+# runs bin/delve-autolock (exec-once): the screen is locked at once, and it is unlocked
+# over VNC with the operator's password (or `pkill -USR1 hyprlock` over SSH).
 # The login keyring is not unlocked by an autologin: what keeps a secret there asks for
 # the password once the session is unlocked.
 #

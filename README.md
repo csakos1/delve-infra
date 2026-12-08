@@ -116,6 +116,8 @@ wrong thing and puts the boundary where it cannot be talked around:
 
 ```
 bin/
+  delve-autolock            the operator's Hyprland session after an SDDM autologin: locks
+                            it at once with hyprlock; a manual login is not locked (D-69)
   delve-env                 writes /etc/delve/env from a development env file
   delve-helper              root helper for the backend: fixed verbs over a unix socket
   delve-smart               SMART summary of every disk, for the helper to read (D-64)
@@ -147,7 +149,8 @@ tts/
 wake/
   delve-wake                wakes the machine from another device of its LAN (D-69): one
                             stdlib Python file on a Raspberry Pi, behind `tailscale serve`,
-                            three magic packets per request, its own bearer token
+                            three magic packets per request and a round more after 20,
+                            60 and 120 s, its own bearer token
   delve-wake.service        its hardened system unit (no capability, loopback only)
   wake.env.example          its settings (/etc/delve-wake/wake.env, 0600)
   install.sh                installs it on the Pi, with a new token the first time (step 27)
@@ -560,7 +563,10 @@ This is a record of a working setup, not a turnkey installer. Paths use
       `brd`), starts the unit and puts `tailscale serve --bg --https=443
       http://127.0.0.1:8790` in front of it. Check from the Pi with the machine off:
       `(set -a; . /etc/delve-wake/wake.env; set +a; python3 -I
-      /usr/local/lib/delve-wake/delve-wake --send)` - the machine starts.
+      /usr/local/lib/delve-wake/delve-wake --send)` - the machine starts. A wake asked
+      over HTTP is sent again 20, 60 and 120 s later (`DELVE_WAKE_FOLLOW_UPS`), so one
+      pressed while the machine is still shutting down is not lost. After changing
+      `wake/`: copy it again and run `sudo sh wake/install.sh` (the settings are kept).
     - **The backend** gives the app the waker's address and token (backend API 33):
       `DELVE_WAKE_URL=https://<the Pi's tailnet name>` and `DELVE_WAKE_TOKEN=<the token in
       the Pi's wake.env>` in `/etc/delve/env`, then `sudo systemctl restart
@@ -569,10 +575,12 @@ This is a record of a working setup, not a turnkey installer. Paths use
     - **The session.** For the remote desktop the operator's session has to run: copy
       `etc/sddm.conf.d/20-delve-autologin.conf.example` to
       `/etc/sddm.conf.d/20-delve-autologin.conf` (`User=`, `Session=` from
-      `ls /usr/share/wayland-sessions/`) and make hyprlock the first `exec-once` of the
-      Hyprland config (`exec-once = hyprlock --immediate-render --no-fade-in`), before
-      wayvnc. After a boot the screen shows the lock; it is unlocked over VNC, or with
-      `pkill -USR1 hyprlock` over SSH when the VNC keyboard does not reach the lock.
+      `ls /usr/share/wayland-sessions/` - with uwsm, `hyprland-uwsm.desktop`), copy
+      `bin/delve-autolock` to `~/.local/bin/` and add `exec-once =
+      ~/.local/bin/delve-autolock` to the Hyprland user config (the part an update of the
+      dotfiles keeps). After a boot the screen shows the lock; a manual login is not
+      locked. It is unlocked over VNC, or with `pkill -USR1 hyprlock` over SSH when the
+      VNC keyboard does not reach the lock.
     - **The test:** `systemctl poweroff`, Wake in the app (or the `--send` above), the boot
       push, the app connects, VNC shows the lock, unlock. `journalctl -u delve-wake` on the
       Pi has one line per wake, with who asked.
@@ -588,7 +596,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
 | `tests/test_delve_stt.py` | CI (stt job) + host | speech to text (D-66), with `delve-stt-fake` (the program with a stand-in for the model): the health answer, WAV at 8 / 16 / 44.1 / 48 kHz mono and stereo reaching the model as 16 kHz samples, the text tidied and in UTF-8, silence as an empty text, the length and size limits (the client still gets its answer), bad request lines, short and long bodies, audio that does not decode, a stalled client, nothing of the text in the log, the idle exit, the socket from systemd (fd 3), refusing to start without a socket or a model |
 | `tests/test_delve_tts.py` | CI + host | speech (D-67), the real program with a tone instead of the model (`DELVE_TTS_FAKE=1`, no torch): the health answer that loads nothing, a WAV whose length follows the text, `load` once, `busy` when the card's free memory is short (the reserve and the need), bad and too long requests, a failed generation costing one answer, a stalled client, requests waiting for a load, nothing of the text in the log, the idle exit, `unload` answering then exiting, the socket from systemd (fd 3), refusing to start without a socket, a model or the voice's text, `--say` into a file |
-| `tests/test_delve_wake.py` | CI + host | the waker (D-69): the MAC and the 102-byte magic packet, the settings and their refusals (a short token, a non-loopback listener, a broadcast that cannot reach the LAN), three rounds per wake and none again within ten seconds, a failed send keeping no state, who asked as the journal gets it, the HTTP side on the loopback (the token, 401 / 404 / 405 / 411 / 413, keep-alive), the real UDP sender on the loopback |
+| `tests/test_delve_wake.py` | CI + host | the waker (D-69): the MAC and the 102-byte magic packet, the settings and their refusals (a short token, a non-loopback listener, a broadcast that cannot reach the LAN, follow-ups that do not grow), three rounds per wake and none again within ten seconds, the follow-ups (sent after the answer, stopped by the next wake, none for a repeat, a failed one logged and the next still sent, none from the command line), a failed send keeping no state, who asked as the journal gets it, the HTTP side on the loopback (the token, 401 / 404 / 405 / 411 / 413, keep-alive), the real UDP sender on the loopback |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
 | `tests/test_water_schema.py` | CI + host | `water` payload validator: ranges, types, time window, unknown fields |
 | `tests/test_water_level.py` | CI + host | gauge table parser against the synthetic fixture + 13 malformed variants |
