@@ -66,9 +66,11 @@ fixtures that pin the behaviour down.
 | `delve-backend` | system user `delve` | `127.0.0.1:8700`; tailnet via `tailscale serve` | system unit (`systemd/delve-backend.service`) |
 | `delve-stt` (speech to text, Parakeet on the CPU) | dynamic user, no network | `/run/delve-stt.sock` (root:delve 0660) | system socket unit, the first request starts it (D-66) |
 | `delve-tts` (speech, OmniVoice on the RTX 4070 SUPER) | dynamic user, no network | `/run/delve-tts.sock` (root:delve 0660) | system socket unit, the first request starts it, 15 idle minutes stop it (D-67) |
+| `delve-wake` (wakes the machine; on a Raspberry Pi of the same LAN) | dynamic user, no capability | `127.0.0.1:8790` on the Pi; tailnet via the Pi's `tailscale serve` | system unit on the Pi (D-69) |
 | phone client | – | – | planned |
 
-Everything starts from systemd at boot without a graphical login. The gateway waits
+Everything starts from systemd at boot without a graphical login; only the remote desktop
+(wayvnc, in the operator's session) needs one - an SDDM autologin, locked (D-69). The gateway waits
 for the model server's health endpoint before it starts (`bin/wait-llama.sh`).
 
 Details: [`docs/architecture.md`](docs/architecture.md).
@@ -142,6 +144,13 @@ tts/
   requirements.lock         the venv exactly as measured (uv pip freeze)
   model-files.txt           the model's files and sizes (k2-fsa/OmniVoice at the measured revision)
   install.sh                Python, the venv, the model, the voices, the units (step 25)
+wake/
+  delve-wake                wakes the machine from another device of its LAN (D-69): one
+                            stdlib Python file on a Raspberry Pi, behind `tailscale serve`,
+                            three magic packets per request, its own bearer token
+  delve-wake.service        its hardened system unit (no capability, loopback only)
+  wake.env.example          its settings (/etc/delve-wake/wake.env, 0600)
+  install.sh                installs it on the Pi, with a new token the first time (step 27)
 shell/
   delve-term.zsh            zsh hook (preexec / precmd): reports the commands that run
                             longer than 10 s; sourced from the operator's ~/.zshrc
@@ -155,6 +164,8 @@ etc/
   delve/helper.env.example  users and units the helper controls
   delve/desk.env.example    the desktop agent's token (the operator's ~/.config/delve/desk.env)
   sudoers.d/agent.template  smartctl whitelist with @DISK_n@ placeholders
+  sddm.conf.d/20-delve-autologin.conf.example  the operator's session after a boot,
+                            locked by hyprlock (D-69, step 27)
 llama/
   presets/                  one environment file per model for llama-server.service
 hermes/
@@ -532,6 +543,39 @@ This is a record of a working setup, not a turnkey installer. Paths use
     and note what it took. To see it in the app's Machine view, add `delve-tts.socket` to
     `WATCH_UNITS` in `/etc/delve/helper.env`.
 26. **Reboot without logging in**, connect over SSH, run `ops/post-boot-check.sh`.
+27. **Waking the machine (Delve W1, D-69):** when the machine is off, so is the backend;
+    a Raspberry Pi wired to the same LAN wakes it, the app asks the Pi over the tailnet.
+    - **The machine.** The wired card keeps Wake-on-LAN through NetworkManager, and has it
+      at once:
+      `nmcli connection modify "<the wired connection>" 802-3-ethernet.wake-on-lan magic`,
+      `sudo ethtool -s <iface> wol g`; `ethtool <iface>` says `Wake-on: g`. In the board's
+      setup (ASUS: Advanced → APM Configuration): ErP Ready **Disabled**, Power On By
+      PCI-E **Enabled**, Restore AC Power Loss **Power On** (it only acts after the power
+      was really gone). After `systemctl poweroff` the card's link light stays on.
+    - **The Pi.** Raspberry Pi OS Lite (64-bit), an SSH key, wired to the router, Tailscale
+      in the same tailnet (`curl -fsSL https://tailscale.com/install.sh | sh`,
+      `sudo tailscale up`). Copy `wake/` to it and run, with the machine's MAC:
+      `sudo sh wake/install.sh <MAC>` - it installs `delve-wake`, writes
+      `/etc/delve-wake/wake.env` with a new token (the broadcast address is the Pi's LAN
+      `brd`), starts the unit and puts `tailscale serve --bg --https=443
+      http://127.0.0.1:8790` in front of it. Check from the Pi with the machine off:
+      `(set -a; . /etc/delve-wake/wake.env; set +a; python3 -I
+      /usr/local/lib/delve-wake/delve-wake --send)` - the machine starts.
+    - **The backend** gives the app the waker's address and token (backend API 33):
+      `DELVE_WAKE_URL=https://<the Pi's tailnet name>` and `DELVE_WAKE_TOKEN=<the token in
+      the Pi's wake.env>` in `/etc/delve/env`, then `sudo systemctl restart
+      delve-backend`. The app keeps them while the machine is up, and shows **Wake** when
+      it no longer answers.
+    - **The session.** For the remote desktop the operator's session has to run: copy
+      `etc/sddm.conf.d/20-delve-autologin.conf.example` to
+      `/etc/sddm.conf.d/20-delve-autologin.conf` (`User=`, `Session=` from
+      `ls /usr/share/wayland-sessions/`) and make hyprlock the first `exec-once` of the
+      Hyprland config (`exec-once = hyprlock --immediate-render --no-fade-in`), before
+      wayvnc. After a boot the screen shows the lock; it is unlocked over VNC, or with
+      `pkill -USR1 hyprlock` over SSH when the VNC keyboard does not reach the lock.
+    - **The test:** `systemctl poweroff`, Wake in the app (or the `--send` above), the boot
+      push, the app connects, VNC shows the lock, unlock. `journalctl -u delve-wake` on the
+      Pi has one line per wake, with who asked.
 
 ## Tests
 
@@ -544,6 +588,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
 | `tests/test_delve_stt.py` | CI (stt job) + host | speech to text (D-66), with `delve-stt-fake` (the program with a stand-in for the model): the health answer, WAV at 8 / 16 / 44.1 / 48 kHz mono and stereo reaching the model as 16 kHz samples, the text tidied and in UTF-8, silence as an empty text, the length and size limits (the client still gets its answer), bad request lines, short and long bodies, audio that does not decode, a stalled client, nothing of the text in the log, the idle exit, the socket from systemd (fd 3), refusing to start without a socket or a model |
 | `tests/test_delve_tts.py` | CI + host | speech (D-67), the real program with a tone instead of the model (`DELVE_TTS_FAKE=1`, no torch): the health answer that loads nothing, a WAV whose length follows the text, `load` once, `busy` when the card's free memory is short (the reserve and the need), bad and too long requests, a failed generation costing one answer, a stalled client, requests waiting for a load, nothing of the text in the log, the idle exit, `unload` answering then exiting, the socket from systemd (fd 3), refusing to start without a socket, a model or the voice's text, `--say` into a file |
+| `tests/test_delve_wake.py` | CI + host | the waker (D-69): the MAC and the 102-byte magic packet, the settings and their refusals (a short token, a non-loopback listener, a broadcast that cannot reach the LAN), three rounds per wake and none again within ten seconds, a failed send keeping no state, who asked as the journal gets it, the HTTP side on the loopback (the token, 401 / 404 / 405 / 411 / 413, keep-alive), the real UDP sender on the loopback |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
 | `tests/test_water_schema.py` | CI + host | `water` payload validator: ranges, types, time window, unknown fields |
 | `tests/test_water_level.py` | CI + host | gauge table parser against the synthetic fixture + 13 malformed variants |
@@ -562,7 +607,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 The offline tests use only the standard library and run from any directory:
 
 ```sh
-for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_smart test_delve_desk test_delve_term test_delve_tts test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
+for t in test_water_level test_water_schema test_agentcards test_delve_helper test_delve_smart test_delve_desk test_delve_term test_delve_tts test_delve_wake test_updates_check test_watch test_recipes test_news test_newstext; do python3 -I tests/$t.py; done
 ```
 
 `tests/test_delve_stt.py` needs a build with the stand-in model (it skips without one):
@@ -646,6 +691,10 @@ desktop; RTX 3050 8 GB on a chipset x4 slot), 64K context, q8_0 KV cache, one sl
 - **Watchers on any page read the first screen of one URL.** No login, no captcha, no
   infinite scrolling or paging; a site that redesigns its page breaks the recipe
   (`recipe_empty`, fixed from chat with a new candidate).
+
+- **Waking needs the Pi and the power.** A hung machine is not woken (no watchdog), a
+  machine without power is not either - with "power on after power loss" it starts by
+  itself when the power comes back. The waker answers only on the tailnet.
 
 ## License
 

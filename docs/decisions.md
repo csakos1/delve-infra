@@ -583,6 +583,28 @@ for what is the backend's to record (the timeline); the helper's journal keeps t
 `host.status` also reads the CPU's temperature from hwmon (k10temp's Tdie or Tctl,
 coretemp's package), read-only like the rest of it.
 
+## Waking the machine (Delve W1)
+
+**D-69 The machine is woken by another device of its LAN, and the session logs in by
+itself, locked.** The backend cannot wake the machine it runs on, and a magic packet is a
+link-layer broadcast that routers do not forward - so a Raspberry Pi wired to the same LAN
+sends it: `delve-wake`, one stdlib Python file under a hardened unit with no capability,
+listening on the loopback and reached over the tailnet only through `tailscale serve`
+(HTTPS, like the backend). It has one action - three magic packets to the machine's MAC,
+on the broadcast addresses it was given, not again within ten seconds - and no argument a
+request could choose. Its own bearer token, not the tailnet identity alone: any app on the
+phone's VPN reaches the tailnet (the reason of D-48); `tailscale serve`'s
+`Tailscale-User-Login` only goes to the journal, as who asked. The backend gives the app
+the waker's address and token while the machine is up (backend API 33); the app keeps
+them for when it is not. No port of the router is opened. The machine's side is settings:
+the wired card's Wake-on-LAN (`magic`, kept by NetworkManager), the board's power options
+(ErP off, wake by PCI-E, power on after the power comes back), and an SDDM autologin of
+the operator whose Hyprland session locks itself with hyprlock as its first `exec-once` -
+the services never needed a login (D-20), the remote desktop does, because wayvnc runs in
+the session. The login keyring stays locked after an autologin; what keeps a secret there
+asks once the session is unlocked. A machine that hangs is not woken: there is no
+watchdog for now.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -598,6 +620,10 @@ coretemp's package), read-only like the rest of it.
 | Hermes approval-transport plugin | deferred | legacy approval API is verified; revisit if it is removed |
 | `pacman -Syu` as an action of the app | rejected | interactive conflicts, and a new kernel or driver wants a reboot; the agent (approval) or the terminal (D-68) |
 | Writing the package cache from the helper | rejected | its file system is read-only; a oneshot unit that may write the cache alone does it (D-68) |
+| Waking the machine through a port forwarded on the router | rejected | a magic packet is a link-layer broadcast; routers do not forward it to the LAN, and it would open a port to the internet (D-69) |
+| The router's own Wake-on-LAN as the app's way | rejected | reached through the vendor's relay and its own app, with no API the Delve app could call; it may stay on as a manual fallback (D-69) |
+| The tailnet identity (`Tailscale-User-Login`) as the waker's only check | rejected | any app on the phone's VPN reaches the tailnet (D-48); the waker has its own token (D-69) |
+| A hardware watchdog for a hung machine | deferred | not asked for now; `RuntimeWatchdogSec=` with the board's watchdog, or a smart plug with "power on after power loss" (D-69) |
 | Backend running as `agent` | rejected | would see the agent's secrets |
 | Hermes web toolset (`web_search`/`web_extract`) | deferred | needs an outside provider; `page_fetch` covers reading (D-40); search maybe later via `ddgs` with `web.keyless_fallback: false` |
 | Hermes agent-mode cron / `monitor` for watchers | rejected | model calls outside the backend queue on the single slot (D-38) |

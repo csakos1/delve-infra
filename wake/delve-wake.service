@@ -1,0 +1,51 @@
+# Delve wake-on-LAN (D-69): a system unit on the waking device (a Raspberry Pi on the same
+# LAN as the Delve machine). Listens on the loopback only; the tailnet reaches it through
+# `tailscale serve --bg --https=443 http://127.0.0.1:8790`. Sends UDP broadcasts and takes
+# no other action; needs no capability (a broadcast to a UDP port needs none).
+# Install: wake/install.sh (as root, on the waking device).
+# Check:   `systemctl status delve-wake`, `journalctl -u delve-wake` (one line per wake),
+#          `curl -s 127.0.0.1:8790/health`.
+[Unit]
+Description=Delve wake-on-LAN (wakes the Delve machine from the tailnet)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/delve-wake/wake.env
+ExecStart=/usr/bin/python3 -I /usr/local/lib/delve-wake/delve-wake
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5
+MemoryMax=64M
+TasksMax=16
+UMask=0077
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+# IPv4 for the listener and the broadcast; no netlink, no packet sockets
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
