@@ -1,7 +1,9 @@
-"""wake/delve-wake offline tests (D-69): the MAC and the magic packet, the settings and
-their refusals, the follow-ups after a wake (sent, stopped by the next wake, a failed one),
-and the HTTP side on the loopback - the token, a wake, a repeated one, a failed send, who
-asked, bad requests - with a recording sender instead of the network.
+"""wake/delve-wake offline tests (D-69, D-70): the MAC and the magic packet, the settings
+and their refusals, the follow-ups after a wake (sent, stopped by the next wake, a failed
+one, cancelled), the power probe (up, down, kept three seconds, not configured), and the
+HTTP side on the loopback - the token, a wake, a repeated one, a failed send, who asked,
+a cancel, the power state, bad requests - with a recording sender and a scripted prober
+instead of the network.
 
 No Raspberry Pi, Tailscale or LAN needed. Exit 0 = all OK.
 """
@@ -61,6 +63,21 @@ class Clock:
         return self.now
 
 
+class Prober:
+    """Answers the probe with `self.how`; records each call."""
+
+    def __init__(self, how: str = "connected") -> None:
+        self.how = how
+        self.calls: list[tuple[str, int, float]] = []
+
+    def __call__(self, host: str, port: int, timeout: float) -> str:
+        self.calls.append((host, port, timeout))
+        return self.how
+
+
+PROBE_ENV = {**ENV, "DELVE_WAKE_PROBE": "192.168.1.10:22"}
+
+
 class PacketTest(unittest.TestCase):
     def test_mac_forms(self) -> None:
         raw = bytes.fromhex("021122334455")
@@ -103,6 +120,21 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.name, "the computer")
         self.assertEqual(cfg.follow_ups, (20.0, 60.0, 120.0))
         self.assertIn("follow_ups=20,60,120", cfg.describe())
+        self.assertIsNone(cfg.probe)
+        self.assertIn("probe=none", cfg.describe())
+
+    def test_probe(self) -> None:
+        env = {**ENV, "DELVE_WAKE_BIND": "127.0.0.1:8790"}
+        for given, kept in (
+            ("192.168.1.10:22", ("192.168.1.10", 22)),
+            (" 10.0.0.5:2222 ", ("10.0.0.5", 2222)),
+            ("172.16.3.4:5901", ("172.16.3.4", 5901)),
+            ("", None),
+        ):
+            with self.subTest(given=given):
+                self.assertEqual(wake.load_config({**env, "DELVE_WAKE_PROBE": given}).probe, kept)
+        cfg = wake.load_config({**env, "DELVE_WAKE_PROBE": "192.168.1.10:22"})
+        self.assertIn("probe=192.168.1.10:22", cfg.describe())
 
     def test_follow_ups(self) -> None:
         env = {**ENV, "DELVE_WAKE_BIND": "127.0.0.1:8790"}
@@ -157,6 +189,17 @@ class ConfigTest(unittest.TestCase):
             "follow-ups not growing": {"DELVE_WAKE_FOLLOW_UPS": "60,20"},
             "follow-ups twice the same": {"DELVE_WAKE_FOLLOW_UPS": "20,20"},
             "six follow-ups": {"DELVE_WAKE_FOLLOW_UPS": "1,2,3,4,5,6"},
+            "probe without port": {"DELVE_WAKE_PROBE": "192.168.1.10"},
+            "probe port 0": {"DELVE_WAKE_PROBE": "192.168.1.10:0"},
+            "probe port text": {"DELVE_WAKE_PROBE": "192.168.1.10:ssh"},
+            "probe a name": {"DELVE_WAKE_PROBE": "csakos.lan:22"},
+            "probe IPv6": {"DELVE_WAKE_PROBE": "fd00::5:22"},
+            "probe loopback": {"DELVE_WAKE_PROBE": "127.0.0.1:22"},
+            "probe a public address": {"DELVE_WAKE_PROBE": "8.8.8.8:22"},
+            "probe a tailnet address": {"DELVE_WAKE_PROBE": "100.101.102.103:22"},
+            "probe link-local": {"DELVE_WAKE_PROBE": "169.254.1.2:22"},
+            "probe a broadcast": {"DELVE_WAKE_PROBE": "192.168.1.255:22"},
+            "probe unspecified": {"DELVE_WAKE_PROBE": "0.0.0.0:22"},
         }
         for what, change in cases.items():
             with self.subTest(what), self.assertRaises(wake.ConfigError):
@@ -314,14 +357,109 @@ class FollowUpTest(unittest.TestCase):
         waker = wake.Waker(cfg, self.sent, self.clock, lambda _s: None)
         self.assertEqual(waker.wake(None)["follow_ups"], [])
         self.assertIsNone(waker.follow_thread)
+        self.assertEqual(waker.cancel(None), {"cancelled": 0})
+
+    def test_cancel(self) -> None:
+        slow = wake.load_config({**ENV, "DELVE_WAKE_FOLLOW_UPS": "0.3,0.6"}, allow_any_port=True)
+        waker = wake.Waker(slow, self.sent, self.clock, lambda _s: None)
+        waker.wake(None)
+        self.assertEqual(waker.cancel("backend@example.com"), {"cancelled": 2})
+        self.join(waker.follow_thread)
+        self.assertEqual(len(self.sent.calls), 3)  # the wake's rounds only
+        self.assertIn("2 follow-up(s) cancelled by backend@example.com", self.log.getvalue())
+        self.assertEqual(waker.cancel(None), {"cancelled": 0})  # nothing left the second time
+
+    def test_cancel_after_some_were_sent(self) -> None:
+        mixed = wake.load_config({**ENV, "DELVE_WAKE_FOLLOW_UPS": "0.05,5"}, allow_any_port=True)
+        waker = wake.Waker(mixed, self.sent, self.clock, lambda _s: None)
+        try:
+            waker.wake(None)
+            for _ in range(200):  # the first follow-up goes after 0.05 s
+                if len(self.sent.calls) == 4:
+                    break
+                threading.Event().wait(0.01)
+            self.assertEqual(len(self.sent.calls), 4)
+            self.assertEqual(waker.cancel(None), {"cancelled": 1})
+            self.join(waker.follow_thread)
+        finally:
+            waker.stop()
+        self.assertEqual(len(self.sent.calls), 4)
+
+    def test_a_wake_after_a_cancel_starts_them_again(self) -> None:
+        self.waker.wake(None)
+        self.waker.cancel(None)
+        first = self.waker.follow_thread
+        self.clock.now += 11
+        self.waker.wake(None)
+        self.join(first)
+        self.join(self.waker.follow_thread)
+        self.assertEqual(len(self.sent.calls), 3 + 3 + 2)
+
+
+class PowerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = Clock()
+        self.prober = Prober()
+        cfg = wake.load_config(PROBE_ENV, allow_any_port=True)
+        self.waker = wake.Waker(cfg, Recorder(), self.clock, lambda _s: None, self.prober)
+
+    def test_up_and_down(self) -> None:
+        for how, machine in (("connected", "up"), ("refused", "up"),
+                             ("timeout", "down"), ("unreachable", "down")):
+            with self.subTest(how=how):
+                self.clock.now += 10  # past the kept answer
+                self.prober.how = how
+                power = self.waker.power()
+                self.assertEqual((power["machine"], power["how"]), (machine, how))
+                self.assertEqual(power["name"], "the computer")
+                self.assertTrue(power["checked_at"].endswith("Z"))
+        self.assertEqual(self.prober.calls[-1], ("192.168.1.10", 22, 1.5))
+
+    def test_kept_three_seconds(self) -> None:
+        first = self.waker.power()
+        self.prober.how = "timeout"
+        self.clock.now += 2.9
+        self.assertEqual(self.waker.power(), first)
+        self.assertEqual(len(self.prober.calls), 1)
+        self.clock.now += 0.2
+        self.assertEqual(self.waker.power()["machine"], "down")
+        self.assertEqual(len(self.prober.calls), 2)
+        self.clock.now -= 3600  # a clock going back asks again
+        self.waker.power()
+        self.assertEqual(len(self.prober.calls), 3)
+
+    def test_last_wake(self) -> None:
+        self.assertIsNone(self.waker.power()["last_wake_at"])
+        with redirect_stderr(io.StringIO()):
+            body = self.waker.wake(None)
+        self.assertEqual(self.waker.power()["last_wake_at"], body["sent_at"])  # even when kept
+
+    def test_not_configured(self) -> None:
+        waker = wake.Waker(wake.load_config(ENV, allow_any_port=True), Recorder(), self.clock)
+        with self.assertRaises(wake.NotConfigured):
+            waker.power()
+
+    def test_real_probe_on_the_loopback(self) -> None:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        try:
+            self.assertEqual(wake.tcp_probe("127.0.0.1", port, 2), "connected")
+        finally:
+            listener.close()
+        self.assertEqual(wake.tcp_probe("127.0.0.1", port, 2), "refused")  # nothing listens now
 
 
 class HttpTest(unittest.TestCase):
+    env = ENV
+
     def setUp(self) -> None:
         self.sent = Recorder()
         self.clock = Clock()
-        cfg = wake.load_config(ENV, allow_any_port=True)
-        self.waker = wake.Waker(cfg, self.sent, self.clock, lambda _s: None)
+        self.prober = Prober()
+        cfg = wake.load_config(self.env, allow_any_port=True)
+        self.waker = wake.Waker(cfg, self.sent, self.clock, lambda _s: None, self.prober)
         self.server = wake.make_server(self.waker)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
@@ -360,9 +498,10 @@ class HttpTest(unittest.TestCase):
 
     def test_token_needed(self) -> None:
         for token in (None, "", "x" * 36, TOKEN + "x", TOKEN[:-1]):
-            for method in ("GET", "POST"):
-                with self.subTest(token=token, method=method):
-                    status, body, resp = self.request(method, "/api/v1/wake", token=token)
+            for method, path in (("GET", "/api/v1/wake"), ("POST", "/api/v1/wake"),
+                                 ("POST", "/api/v1/wake/cancel"), ("GET", "/api/v1/power")):
+                with self.subTest(token=token, method=method, path=path):
+                    status, body, resp = self.request(method, path, token=token)
                     self.assertEqual(status, 401)
                     self.assertEqual(body["code"], "unauthorized")
                     self.assertEqual(resp.getheader("WWW-Authenticate"), "Bearer")
@@ -421,6 +560,14 @@ class HttpTest(unittest.TestCase):
             status, body, resp = self.request(method, "/api/v1/wake", body=b"{}")
             self.assertEqual((status, body["code"]), (405, "method_not_allowed"))
             self.assertEqual(resp.getheader("Allow"), "GET, POST")
+        for method, path, allow in (("GET", "/api/v1/wake/cancel", "POST"),
+                                    ("DELETE", "/api/v1/wake/cancel", "POST"),
+                                    ("POST", "/api/v1/power", "GET"),
+                                    ("POST", "/health", "GET")):
+            with self.subTest(method=method, path=path):
+                status, body, resp = self.request(method, path)
+                self.assertEqual((status, body["code"]), (405, "method_not_allowed"))
+                self.assertEqual(resp.getheader("Allow"), allow)
         status, body, _ = self.request("POST", "/api/v1/wake", body=b"x" * 2000)
         self.assertEqual((status, body["code"]), (413, "too_large"))
         self.assertEqual(self.sent.calls, [])
@@ -437,6 +584,16 @@ class HttpTest(unittest.TestCase):
         self.assertIn(b" 411 ", data.split(b"\r\n", 1)[0])
         self.assertEqual(self.sent.calls, [])
 
+    def test_cancel(self) -> None:
+        status, body, _ = self.request("POST", "/api/v1/wake/cancel")
+        self.assertEqual((status, body), (200, {"cancelled": 0}))
+        self.assertEqual(self.sent.calls, [])
+
+    def test_power_not_configured(self) -> None:
+        status, body, _ = self.request("GET", "/api/v1/power")
+        self.assertEqual((status, body["code"]), (404, "not_configured"))
+        self.assertEqual(self.prober.calls, [])
+
     def test_keep_alive(self) -> None:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         for _ in range(3):
@@ -445,6 +602,47 @@ class HttpTest(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             resp.read()
         conn.close()
+
+
+class HttpPowerTest(HttpTest):
+    """The same server with DELVE_WAKE_PROBE set (every HttpTest runs again with it)."""
+
+    env = PROBE_ENV
+
+    def test_power_not_configured(self) -> None:  # configured here
+        self.test_power()
+
+    def test_power(self) -> None:
+        status, body, resp = self.request("GET", "/api/v1/power")
+        self.assertEqual(status, 200)
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+        self.assertEqual(
+            {k: body[k] for k in ("name", "machine", "how", "last_wake_at")},
+            {"name": "the computer", "machine": "up", "how": "connected", "last_wake_at": None},
+        )
+        self.prober.how = "timeout"
+        self.clock.now += 5
+        _, body, _ = self.request("GET", "/api/v1/power?now=1")
+        self.assertEqual((body["machine"], body["how"]), ("down", "timeout"))
+        self.assertEqual(len(self.prober.calls), 2)
+
+    def test_cancel_follow_ups_over_http(self) -> None:
+        cfg = wake.load_config({**PROBE_ENV, "DELVE_WAKE_FOLLOW_UPS": "5"}, allow_any_port=True)
+        self.server.shutdown()
+        self.server.server_close()
+        self.waker = wake.Waker(cfg, self.sent, self.clock, lambda _s: None, self.prober)
+        self.server = wake.make_server(self.waker)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+        self.request("POST", "/api/v1/wake")
+        status, body, _ = self.request(
+            "POST", "/api/v1/wake/cancel", headers={"Tailscale-User-Login": "delve@example.com"}
+        )
+        self.assertEqual((status, body), (200, {"cancelled": 1}))
+        assert self.waker.follow_thread is not None
+        self.waker.follow_thread.join(timeout=5)
+        self.assertEqual(len(self.sent.calls), 3)
+        self.assertIn("1 follow-up(s) cancelled by delve@example.com", self.log.getvalue())
 
 
 class MainTest(unittest.TestCase):
@@ -477,6 +675,20 @@ class MainTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(wake.main(["--send"], env, sent), 1)
         self.assertIn("Network is unreachable", err.getvalue())
+
+    def test_probe_once(self) -> None:
+        env = {**PROBE_ENV, "DELVE_WAKE_BIND": "127.0.0.1:8790"}
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(wake.main(["--probe"], env, Recorder(), Prober("refused")), 0)
+        self.assertEqual(out.getvalue().strip(), "192.168.1.10:22: up (refused)")
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(wake.main(["--probe"], env, Recorder(), Prober("timeout")), 0)
+        self.assertEqual(out.getvalue().strip(), "192.168.1.10:22: down (timeout)")
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(
+                wake.main(["--probe"], {**ENV, "DELVE_WAKE_BIND": "127.0.0.1:8790"}), 2
+            )
+        self.assertIn("DELVE_WAKE_PROBE is not set", err.getvalue())
 
     def test_real_socket_broadcast_to_loopback(self) -> None:
         # the real sender, aimed at a UDP socket on the loopback instead of the LAN

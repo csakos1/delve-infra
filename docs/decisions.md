@@ -583,7 +583,7 @@ for what is the backend's to record (the timeline); the helper's journal keeps t
 `host.status` also reads the CPU's temperature from hwmon (k10temp's Tdie or Tctl,
 coretemp's package), read-only like the rest of it.
 
-## Waking the machine (Delve W1)
+## Waking the machine, On and Off (Delve W1, W2)
 
 **D-69 The machine is woken by another device of its LAN, and the session logs in by
 itself, locked.** The backend cannot wake the machine it runs on, and a magic packet is a
@@ -612,6 +612,27 @@ because wayvnc runs in the session. The login keyring stays locked after an auto
 asks once the session is unlocked. A machine that hangs is not woken: there is no
 watchdog for now.
 
+**D-70 On and Off from the phone: the Pi tells whether the machine is up, and a power-off
+first cancels the waker's follow-ups.** The app's own connection cannot tell a machine
+that is off from a phone that cannot reach home or a backend that stopped answering, and
+an always-visible On / Off (and a home-screen widget) needs that difference. The Pi is on
+the machine's LAN, so it asks: `GET /api/v1/power` makes one TCP connection to
+`DELVE_WAKE_PROBE` (the machine's LAN address and its sshd's port; a private IPv4 address,
+set by hand) with a 1.5 s timeout - connected, or refused by a running kernel, is `up`; a
+timeout or no route is `down`. The answer is kept three seconds, so a widget, the app and
+the backend asking at once cost one connection; without the setting it is a 404
+`not_configured` and the app keeps W1's behaviour. The port is the one the firewall's
+public zone already opens (`ssh`); no new port, no capability (a TCP connection needs
+none, unlike ICMP from a `DynamicUser`). Powering off is the helper's `host.poweroff`,
+`host.reboot`'s twin (`systemctl poweroff` ten seconds later through the transient
+`delve-poweroff.timer`, `busy` while pacman runs), and the two refuse each other while the
+other's timer waits - the unit file in `/run/systemd/transient/` says so without a call.
+The waker's follow-ups (D-69) start a machine powered off within two minutes of a wake,
+so the backend cancels them first: `POST /api/v1/wake/cancel` stops the ones left and
+answers how many; a later wake starts them over. The app reaches the Pi with the token it
+already has (backend API 33); the backend gets the cancel in with the same token before it
+asks the helper.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -630,6 +651,9 @@ watchdog for now.
 | Waking the machine through a port forwarded on the router | rejected | a magic packet is a link-layer broadcast; routers do not forward it to the LAN, and it would open a port to the internet (D-69) |
 | The router's own Wake-on-LAN as the app's way | rejected | reached through the vendor's relay and its own app, with no API the Delve app could call; it may stay on as a manual fallback (D-69) |
 | The tailnet identity (`Tailscale-User-Login`) as the waker's only check | rejected | any app on the phone's VPN reaches the tailnet (D-48); the waker has its own token (D-69) |
+| The app's own connection as the machine's state | rejected | it cannot tell "off" from "the phone cannot reach home" or "the backend stopped"; the Pi asks the machine on the LAN (D-70) |
+| ICMP echo as the power probe | deferred | an unprivileged ICMP socket needs `net.ipv4.ping_group_range` to cover the waker's dynamic group; the sshd port answers through the firewall already (D-70) |
+| A power-off that also keeps the waker's follow-ups | rejected | they start a machine powered off within two minutes of a wake; the backend cancels them first (D-70) |
 | A hardware watchdog for a hung machine | deferred | not asked for now; `RuntimeWatchdogSec=` with the board's watchdog, or a smart plug with "power on after power loss" (D-69) |
 | Backend running as `agent` | rejected | would see the agent's secrets |
 | Hermes web toolset (`web_search`/`web_extract`) | deferred | needs an outside provider; `page_fetch` covers reading (D-40); search maybe later via `ddgs` with `web.keyless_fallback: false` |

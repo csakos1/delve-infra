@@ -1410,6 +1410,11 @@ REBOOT = (
     "--timer-property=AccuracySec=1s", "--description=Delve: reboot asked from the app",
     "--", "/usr/bin/systemctl", "reboot",
 )
+POWEROFF = (
+    "/usr/bin/systemd-run", "--unit=delve-poweroff", "--on-active=10s",
+    "--timer-property=AccuracySec=1s", "--description=Delve: power-off asked from the app",
+    "--", "/usr/bin/systemctl", "poweroff",
+)
 RESTART = ("/usr/bin/systemctl", "--user", "-M", "agent@", "restart", "--no-block", "hermes-gateway")
 # paccache's summary lines (pacman-contrib 1.10), on stderr after an empty line
 DRY_SOME = "\n==> finished dry run: 143 candidates (disk space saved: 2.11 GiB)\n"
@@ -1422,16 +1427,24 @@ class Actions(Base):
 
     def setUp(self) -> None:
         super().setUp()
-        self._saved = (helper.USER_SOCKET_DIR, helper.PACMAN_LOCK, helper.SMART_FILE)
+        self._saved = (helper.USER_SOCKET_DIR, helper.PACMAN_LOCK, helper.SMART_FILE,
+                       helper.TRANSIENT_DIR)
         self.tmp = tempfile.mkdtemp(prefix="delve-actions-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         helper.USER_SOCKET_DIR = "/nonexistent/delve-helper-user"  # the -M route: exact argv
         helper.PACMAN_LOCK = os.path.join(self.tmp, "db.lck")
         helper.SMART_FILE = os.path.join(self.tmp, "smart.json")
+        helper.TRANSIENT_DIR = os.path.join(self.tmp, "transient")
+        os.mkdir(helper.TRANSIENT_DIR)
 
     def tearDown(self) -> None:
-        helper.USER_SOCKET_DIR, helper.PACMAN_LOCK, helper.SMART_FILE = self._saved
+        (helper.USER_SOCKET_DIR, helper.PACMAN_LOCK, helper.SMART_FILE,
+         helper.TRANSIENT_DIR) = self._saved
         super().tearDown()
+
+    def timer_waits(self, unit: str) -> None:
+        with open(os.path.join(helper.TRANSIENT_DIR, f"{unit}.timer"), "w", encoding="ascii"):
+            pass
 
     def use_seq(self, answers: dict) -> SeqRun:
         fake = SeqRun(answers)
@@ -1538,10 +1551,40 @@ class Actions(Base):
         r = self.ask('{"verb": "host.reboot"}')
         self.assertEqual((r["error"], r["message"]), ("failed", "Failed to connect to bus: Permission denied"))
 
+    def test_poweroff(self) -> None:
+        fake = self.use({POWEROFF: (0, "", "Running timer as unit: delve-poweroff.timer\nWill run service as unit: delve-poweroff.service\n")})
+        r = self.ask('{"verb": "host.poweroff"}')
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["data"], {"in_s": 10, "already": False})
+        self.assertEqual(fake.calls[0][1], helper.CONTROL_TIMEOUT_S)
+
+    def test_poweroff_asked_twice(self) -> None:
+        self.use({POWEROFF: (1, "", "Failed to start transient timer unit: Unit delve-poweroff.timer was already loaded or has a fragment file.\n")})
+        self.assertEqual(self.ask('{"verb": "host.poweroff"}')["data"], {"in_s": None, "already": True})
+
+    def test_poweroff_failure(self) -> None:
+        self.use({POWEROFF: (1, "", "Failed to connect to bus: Permission denied\n")})
+        r = self.ask('{"verb": "host.poweroff"}')
+        self.assertEqual((r["error"], r["message"]), ("failed", "Failed to connect to bus: Permission denied"))
+
+    def test_reboot_and_poweroff_refuse_each_other(self) -> None:
+        fake = self.use({})
+        self.timer_waits("delve-reboot")
+        r = self.ask('{"verb": "host.poweroff"}')
+        self.assertEqual((r["error"], r["message"]), ("busy", "a reboot is on its way"))
+        os.remove(os.path.join(helper.TRANSIENT_DIR, "delve-reboot.timer"))
+        self.timer_waits("delve-poweroff")
+        r = self.ask('{"verb": "host.reboot"}')
+        self.assertEqual((r["error"], r["message"]), ("busy", "a power-off is on its way"))
+        self.assertEqual(fake.calls, [])
+        # its own waiting timer is not a refusal: systemd-run answers "already"
+        self.use({POWEROFF: (1, "", "Unit delve-poweroff.timer was already loaded or has a fragment file.\n")})
+        self.assertEqual(self.ask('{"verb": "host.poweroff"}')["data"]["already"], True)
+
     def test_nothing_while_pacman_runs(self) -> None:
         self.pacman_runs()
         fake = self.use({})
-        for verb in ("host.reboot", "pacman.cache_clean"):
+        for verb in ("host.reboot", "host.poweroff", "pacman.cache_clean"):
             with self.subTest(verb=verb):
                 r = self.ask(json.dumps({"verb": verb}))
                 self.assertEqual((r["ok"], r["error"]), (False, "busy"))
@@ -1549,7 +1592,7 @@ class Actions(Base):
 
     def test_no_arguments(self) -> None:
         fake = self.use({})
-        for verb in ("hermes.restart", "smart.refresh", "pacman.cache_status", "pacman.cache_clean", "host.reboot"):
+        for verb in ("hermes.restart", "smart.refresh", "pacman.cache_status", "pacman.cache_clean", "host.reboot", "host.poweroff"):
             for raw in (json.dumps({"verb": verb, "arg": "now"}), json.dumps({"verb": verb, "force": True})):
                 with self.subTest(raw=raw):
                     r = self.ask(raw)

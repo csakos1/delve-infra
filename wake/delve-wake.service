@@ -1,7 +1,8 @@
 # Delve wake-on-LAN (D-69): a system unit on the waking device (a Raspberry Pi on the same
 # LAN as the Delve machine). Listens on the loopback only; the tailnet reaches it through
-# `tailscale serve --bg --https=443 http://127.0.0.1:8790`. Sends UDP broadcasts and takes
-# no other action; needs no capability (a broadcast to a UDP port needs none).
+# `tailscale serve --bg --https=443 http://127.0.0.1:8790`. Sends UDP broadcasts, and for
+# the power state (D-70) one TCP connection to the machine's sshd; takes no other action
+# and needs no capability (neither a UDP broadcast nor a TCP connection needs one).
 # Install: wake/install.sh (as root, on the waking device).
 # Check:   `systemctl status delve-wake`, `journalctl -u delve-wake` (one line per wake),
 #          `curl -s 127.0.0.1:8790/health`.

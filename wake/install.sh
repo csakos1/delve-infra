@@ -4,12 +4,19 @@
 # new token the first time), the unit, and `tailscale serve` in front of it.
 #
 # Run as root from a copy of the repository's wake/ directory:
-#   sudo sh wake/install.sh <the machine's MAC> [<the LAN's broadcast address>]
+#   sudo sh wake/install.sh [--probe <the machine's LAN address>:22] <the machine's MAC> [<the LAN's broadcast address>]
 # The broadcast address defaults to the brd of this device's LAN address. Run again after
 # changing the program (no arguments needed): the settings and the token are kept.
+# --probe sets DELVE_WAKE_PROBE in the settings (D-70), on the first install or later.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
+probe=
+if [ "${1:-}" = "--probe" ]; then
+  probe=${2:-}
+  [ -n "$probe" ] || { echo "install.sh: --probe needs host:port" >&2; exit 1; }
+  shift 2
+fi
 mac=${1:-}
 bcast=${2:-}
 env=/etc/delve-wake/wake.env
@@ -46,6 +53,17 @@ else
   [ -z "$mac" ] || echo "kept $env - the MAC given is not used (edit the file to change it)"
   [ -n "$mac" ] || echo "kept $env"
 fi
+if [ -n "$probe" ]; then
+  case $probe in
+    *[!0-9.:]*) die "--probe takes an IPv4 address and a port (192.168.1.10:22)" ;;
+  esac
+  if grep -q '^DELVE_WAKE_PROBE=' "$env"; then
+    sed -i "s/^DELVE_WAKE_PROBE=.*/DELVE_WAKE_PROBE=$probe/" "$env"
+  else
+    printf 'DELVE_WAKE_PROBE=%s\n' "$probe" >> "$env"
+  fi
+  echo "set DELVE_WAKE_PROBE=$probe in $env"
+fi
 chmod 0600 "$env"
 
 # the settings, checked the way the unit reads them (the token is not printed)
@@ -60,6 +78,9 @@ if ! curl -sf -m 2 http://127.0.0.1:8790/health >/dev/null; then
   die "delve-wake does not answer on 127.0.0.1:8790"
 fi
 echo "delve-wake answers on 127.0.0.1:8790"
+if grep -q '^DELVE_WAKE_PROBE=.' "$env"; then
+  (set -a; . "$env"; set +a; python3 -I "$prog" --probe) || true
+fi
 
 tailscale serve --bg --https=443 http://127.0.0.1:8790 >/dev/null
 name=$(tailscale status --json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')

@@ -7,19 +7,29 @@ and is reached over the tailnet only through `tailscale serve` (HTTPS), like the
 A magic packet is a link-layer broadcast that routers do not forward, so it has to be sent
 from inside the LAN; no port of the router is opened.
 
-    GET  /health          {"ok": true}                                      (no token)
-    GET  /api/v1/wake     {"name", "last_wake_at", "by"}                    (token)
-    POST /api/v1/wake     {"sent_at", "packets", "repeated", "name"}        (token)
+    GET  /health             {"ok": true}                                   (no token)
+    GET  /api/v1/wake        {"name", "last_wake_at", "by"}                 (token)
+    POST /api/v1/wake        {"sent_at", "packets", "repeated", "name"}     (token)
+    POST /api/v1/wake/cancel {"cancelled"}                                  (token)
+    GET  /api/v1/power       {"name", "machine", "how", "checked_at",
+                              "last_wake_at"}                               (token)
 
 A POST sends three magic packets 0.2 s apart to every configured broadcast address
 (UDP 9), and one more round 20, 60 and 120 seconds later: a machine that is still shutting
 down when Wake is pressed ignores the packets, and the app offers Wake as soon as the
 backend stops - early in the shutdown. A machine that is already up ignores them too; the
 one case they matter is a machine powered off on purpose within two minutes of a wake,
-which they start again. Asked again within ten seconds it sends nothing and answers the
-previous one with `repeated: true`; a later ask starts the follow-ups over. Who asked is
-the `Tailscale-User-Login` header that `tailscale serve` sets (it strips one a client
-sends); it is written to the journal, never the token.
+which they start again - so the machine's backend cancels them before it powers the
+machine off (`POST /api/v1/wake/cancel`, D-70). Asked again within ten seconds it sends
+nothing and answers the previous one with `repeated: true`; a later ask starts the
+follow-ups over. Who asked is the `Tailscale-User-Login` header that `tailscale serve` sets
+(it strips one a client sends); it is written to the journal, never the token.
+
+`GET /api/v1/power` tells whether the machine is up, from the LAN (D-70): a TCP connection
+to `DELVE_WAKE_PROBE` (the machine's LAN address and a port it listens on, its sshd) with
+a 1.5 s timeout - connected or refused means up, a timeout or an unreachable host means
+down. The answer is kept for three seconds; without DELVE_WAKE_PROBE it is a 404
+`not_configured`. The app tells "off" from "the phone cannot reach home" by it.
 
 Configuration, from the environment (`/etc/delve-wake/wake.env`, 0600):
 
@@ -30,10 +40,12 @@ Configuration, from the environment (`/etc/delve-wake/wake.env`, 0600):
     DELVE_WAKE_BIND       host:port to listen on, a loopback address (127.0.0.1:8790)
     DELVE_WAKE_NAME       what the app calls the machine (the computer)
     DELVE_WAKE_FOLLOW_UPS seconds after a wake to send once more (20,60,120; empty: none)
+    DELVE_WAKE_PROBE      the machine's LAN IPv4 address and a TCP port, host:port, for
+                          /api/v1/power (unset: no power state)
 
 `--check` validates the configuration and prints it without the token; `--send` sends the
-packets once from the command line and exits (no follow-ups). Only the standard library
-is used.
+packets once from the command line and exits (no follow-ups); `--probe` asks the machine
+once and prints the answer. Only the standard library is used.
 """
 
 from __future__ import annotations
@@ -57,7 +69,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 API_PATH = "/api/v1/wake"
+CANCEL_PATH = "/api/v1/wake/cancel"
+POWER_PATH = "/api/v1/power"
 HEALTH_PATH = "/health"
+# path -> the methods it answers
+ALLOWED = {
+    HEALTH_PATH: ("GET",),
+    API_PATH: ("GET", "POST"),
+    CANCEL_PATH: ("POST",),
+    POWER_PATH: ("GET",),
+}
 ROUNDS = 3
 ROUND_GAP_S = 0.2
 REPEAT_WINDOW_S = 10.0
@@ -68,14 +89,23 @@ MAX_BODY = 1024
 REQUEST_TIMEOUT_S = 10
 MIN_TOKEN_LEN = 32
 MAX_BY_LEN = 100
+PROBE_TIMEOUT_S = 1.5
+POWER_CACHE_S = 3.0
+UP = ("connected", "refused")  # a refused connection comes from a running machine
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}$")
 
 # packet, addresses, port
 Sender = Callable[[bytes, Sequence[str], int], None]
 Clock = Callable[[], float]
+# host, port, timeout -> "connected" | "refused" | "timeout" | "unreachable"
+Prober = Callable[[str, int, float], str]
 
 
 class ConfigError(ValueError):
+    pass
+
+
+class NotConfigured(Exception):
     pass
 
 
@@ -89,14 +119,16 @@ class Config:
     bind_port: int
     name: str
     follow_ups: tuple[float, ...] = FOLLOW_UPS_S
+    probe: tuple[str, int] | None = None
 
     def describe(self) -> str:
         mac = ":".join(f"{b:02x}" for b in self.mac)
         follow = ",".join(f"{s:g}" for s in self.follow_ups) or "none"
+        probe = f"{self.probe[0]}:{self.probe[1]}" if self.probe else "none"
         return (
             f"name={self.name!r} mac={mac} broadcast={','.join(self.broadcasts)} "
             f"udp={self.port} listen={self.host}:{self.bind_port} follow_ups={follow} "
-            "token=set"
+            f"probe={probe} token=set"
         )
 
 
@@ -156,6 +188,23 @@ def _follow_ups(text: str) -> tuple[float, ...]:
     return tuple(out)
 
 
+def _probe(text: str) -> tuple[str, int] | None:
+    text = text.strip()
+    if not text:
+        return None
+    host, sep, port = text.rpartition(":")
+    if not sep:
+        raise ConfigError("DELVE_WAKE_PROBE is not host:port")
+    try:
+        addr = ipaddress.IPv4Address(host)
+    except ValueError:
+        raise ConfigError("DELVE_WAKE_PROBE: the host is not an IPv4 address") from None
+    if not addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_unspecified \
+            or addr.is_multicast or str(addr).endswith(".255"):
+        raise ConfigError("DELVE_WAKE_PROBE: the host is not a machine's LAN address")
+    return str(addr), _port(port, "DELVE_WAKE_PROBE")
+
+
 def _port(text: str, what: str, *, allow_zero: bool = False) -> int:
     try:
         port = int(text)
@@ -197,6 +246,7 @@ def load_config(env: Mapping[str, str], *, allow_any_port: bool = False) -> Conf
         bind_port=_port(bind_port, "DELVE_WAKE_BIND", allow_zero=allow_any_port),
         name=name,
         follow_ups=FOLLOW_UPS_S if follow_ups is None else _follow_ups(follow_ups),
+        probe=_probe(env.get("DELVE_WAKE_PROBE", "")),
     )
 
 
@@ -205,6 +255,19 @@ def send_udp(packet: bytes, addresses: Sequence[str], port: int) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         for addr in addresses:
             sock.sendto(packet, (addr, port))
+
+
+def tcp_probe(host: str, port: int, timeout: float) -> str:
+    """One TCP connection to the machine: whether something answered, and how."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return "connected"
+    except ConnectionRefusedError:
+        return "refused"
+    except TimeoutError:
+        return "timeout"
+    except OSError:
+        return "unreachable"  # no route, or no answer to ARP: the machine is not there
 
 
 def _iso(ts: float | None) -> str | None:
@@ -230,9 +293,10 @@ def log(line: str) -> None:
 
 
 class Waker:
-    """The state between requests: the last send, and the follow-ups of the last wake
-    (a thread that sends once more after each of `config.follow_ups`). One send at a
-    time; a new wake stops the follow-ups of the one before."""
+    """The state between requests: the last send, the follow-ups of the last wake (a
+    thread that sends once more after each of `config.follow_ups`) and the last answer of
+    the power probe. One send at a time; a new wake stops the follow-ups of the one before,
+    and so does a cancel."""
 
     def __init__(
         self,
@@ -240,17 +304,23 @@ class Waker:
         sender: Sender = send_udp,
         clock: Clock = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        prober: Prober = tcp_probe,
     ) -> None:
         self.config = config
         self._send = sender
         self._clock = clock
         self._sleep = sleep
+        self._probe = prober
         self._lock = threading.Lock()
+        self._probe_lock = threading.Lock()
         self._packet = magic_packet(config.mac)
         self.last_at: float | None = None
         self.last_by: str | None = None
         self._cancel: threading.Event | None = None
+        self._left = 0  # follow-ups of the last wake not sent yet
         self.follow_thread: threading.Thread | None = None
+        self._power: dict[str, Any] | None = None
+        self._power_at = 0.0
 
     def state(self) -> dict[str, Any]:
         with self._lock:
@@ -293,6 +363,7 @@ class Waker:
         if self._cancel is not None:
             self._cancel.set()
             self._cancel = None
+        self._left = len(self.config.follow_ups)
         if not self.config.follow_ups:
             return
         cancel = threading.Event()
@@ -306,14 +377,51 @@ class Waker:
         start = time.monotonic()
         delays = self.config.follow_ups
         for n, delay in enumerate(delays, 1):
-            if cancel.wait(max(0.0, start + delay - time.monotonic())):
+            if cancel.wait(max(0.0, start + delay - time.monotonic())) or cancel.is_set():
                 return
             try:
                 self._send(self._packet, self.config.broadcasts, self.config.port)
             except OSError as exc:
                 log(f"wake: follow-up {n}/{len(delays)} failed: {exc.strerror or exc}")
-                continue
-            log(f"wake: follow-up {n}/{len(delays)} after {delay:g} s")
+            else:
+                log(f"wake: follow-up {n}/{len(delays)} after {delay:g} s")
+            with self._lock:
+                if self._cancel is cancel:
+                    self._left = max(0, self._left - 1)
+
+    def cancel(self, by: str | None) -> dict[str, Any]:
+        """Stops the follow-ups of the last wake: the machine is being powered off on
+        purpose, and a follow-up would start it again."""
+        with self._lock:
+            left = self._left if self._cancel is not None else 0
+            if self._cancel is not None:
+                self._cancel.set()
+                self._cancel = None
+            self._left = 0
+        if left:
+            log(f"wake: {left} follow-up(s) cancelled by {by or 'unknown'}")
+        return {"cancelled": left}
+
+    def power(self) -> dict[str, Any]:
+        """Whether the machine answers on the LAN; one probe per POWER_CACHE_S."""
+        if self.config.probe is None:
+            raise NotConfigured
+        host, port = self.config.probe
+        with self._probe_lock:
+            now = self._clock()
+            if self._power is None or not 0 <= now - self._power_at < POWER_CACHE_S:
+                how = self._probe(host, port, PROBE_TIMEOUT_S)
+                self._power = {
+                    "machine": "up" if how in UP else "down",
+                    "how": how,
+                    "checked_at": _iso(now),
+                }
+                self._power_at = now
+            power = dict(self._power)
+        with self._lock:
+            power["name"] = self.config.name
+            power["last_wake_at"] = _iso(self.last_at)
+        return power
 
     def stop(self) -> None:
         """Stops the follow-ups (the process is ending, or a test is)."""
@@ -321,6 +429,7 @@ class Waker:
             if self._cancel is not None:
                 self._cancel.set()
                 self._cancel = None
+            self._left = 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -383,28 +492,58 @@ class Handler(BaseHTTPRequestHandler):
     def _path(self) -> str:
         return self.path.split("?", 1)[0]
 
-    def do_GET(self) -> None:  # http.server's names
+    def _route(self, method: str) -> str | None:
+        """The path, if it answers this method; otherwise answers 404 / 405 and None."""
         path = self._path()
+        allowed = ALLOWED.get(path)
+        if allowed is None:
+            self._error(HTTPStatus.NOT_FOUND, "not_found", "no such path")
+            return None
+        if method not in allowed:
+            self._error(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                " or ".join(allowed),
+                Allow=", ".join(allowed),
+            )
+            return None
+        return path
+
+    def do_GET(self) -> None:  # http.server's names
+        path = self._route("GET")
+        if path is None:
+            return
         if path == HEALTH_PATH:
             self._json(HTTPStatus.OK, {"ok": True})
-        elif path == API_PATH:
-            if not self._authorized():
-                self._unauthorized()
-                return
+            return
+        if not self._authorized():
+            self._unauthorized()
+            return
+        if path == API_PATH:
             self._json(HTTPStatus.OK, self.waker.state())
-        else:
-            self._error(HTTPStatus.NOT_FOUND, "not_found", "no such path")
+            return
+        try:
+            body = self.waker.power()
+        except NotConfigured:
+            self._error(
+                HTTPStatus.NOT_FOUND, "not_configured", "DELVE_WAKE_PROBE is not set on the waker"
+            )
+            return
+        self._json(HTTPStatus.OK, body)
 
     def do_POST(self) -> None:
         if not self._drain():
             return
-        if self._path() != API_PATH:
-            self._error(HTTPStatus.NOT_FOUND, "not_found", "no such path")
+        path = self._route("POST")
+        if path is None:
             return
         if not self._authorized():
             self._unauthorized()
             return
         by = clean_by(self.headers.get("Tailscale-User-Login"))
+        if path == CANCEL_PATH:
+            self._json(HTTPStatus.OK, self.waker.cancel(by))
+            return
         try:
             body = self.waker.wake(by)
         except OSError as exc:
@@ -414,10 +553,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, body)
 
     def _not_allowed(self) -> None:
-        self._drain()
-        self._error(
-            HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "GET or POST", Allow="GET, POST"
-        )
+        if self._drain():
+            self._route(self.command)
 
     do_PUT = do_DELETE = do_PATCH = _not_allowed  # noqa: N815
 
@@ -433,11 +570,13 @@ def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     sender: Sender = send_udp,
+    prober: Prober = tcp_probe,
 ) -> int:
     parser = argparse.ArgumentParser(prog="delve-wake", description=__doc__.split("\n\n")[0])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate the configuration")
     mode.add_argument("--send", action="store_true", help="send the packets once and exit")
+    mode.add_argument("--probe", action="store_true", help="ask the machine once and exit")
     args = parser.parse_args(argv)
     try:
         config = load_config(os.environ if env is None else env)
@@ -446,6 +585,15 @@ def main(
         return 2
     if args.check:
         print(config.describe())
+        return 0
+    if args.probe:
+        try:
+            power = Waker(config, sender, prober=prober).power()
+        except NotConfigured:
+            log("delve-wake: DELVE_WAKE_PROBE is not set")
+            return 2
+        assert config.probe is not None
+        print(f"{config.probe[0]}:{config.probe[1]}: {power['machine']} ({power['how']})")
         return 0
     if args.send:
         config = dataclasses.replace(config, follow_ups=())  # the process ends at once

@@ -150,7 +150,8 @@ wake/
   delve-wake                wakes the machine from another device of its LAN (D-69): one
                             stdlib Python file on a Raspberry Pi, behind `tailscale serve`,
                             three magic packets per request and a round more after 20,
-                            60 and 120 s, its own bearer token
+                            60 and 120 s (cancelled before a power-off), whether the
+                            machine is up (D-70), its own bearer token
   delve-wake.service        its hardened system unit (no capability, loopback only)
   wake.env.example          its settings (/etc/delve-wake/wake.env, 0600)
   install.sh                installs it on the Pi, with a new token the first time (step 27)
@@ -356,7 +357,9 @@ This is a record of a working setup, not a turnkey installer. Paths use
     how many bytes) and `pacman.cache_clean` (the same for real, in
     `delve-paccache.service`: the helper cannot write the cache), and `host.reboot` (ten
     seconds later, through the transient `delve-reboot.timer`); the last two say `busy`
-    while pacman runs. `host.status` also has the CPU's temperature. Needs pacman-contrib:
+    while pacman runs. `host.poweroff` (Delve W2, D-70) is `host.reboot`'s twin
+    (`delve-poweroff.timer`); the two refuse each other while the other's timer waits.
+    `host.status` also has the CPU's temperature. Needs pacman-contrib:
     ```sh
     sudo install -D -m 0755 bin/delve-helper /usr/local/lib/delve/delve-helper
     sudo install -m 0644 systemd/delve-paccache.service /etc/systemd/system/ && sudo systemctl daemon-reload
@@ -571,6 +574,15 @@ This is a record of a working setup, not a turnkey installer. Paths use
       over HTTP is sent again 20, 60 and 120 s later (`DELVE_WAKE_FOLLOW_UPS`), so one
       pressed while the machine is still shutting down is not lost. After changing
       `wake/`: copy it again and run `sudo sh wake/install.sh` (the settings are kept).
+    - **On and Off (Delve W2, D-70).** The app shows the machine's state from the Pi:
+      `sudo sh wake/install.sh --probe <the machine's LAN address>:22` adds
+      `DELVE_WAKE_PROBE` to the Pi's wake.env (the address should be fixed: a DHCP
+      reservation on the router), and `GET /api/v1/power` answers `up` / `down` from a TCP
+      connection to the machine's sshd. Check from the Pi: `(set -a; . /etc/delve-wake/wake.env;
+      set +a; python3 -I /usr/local/lib/delve-wake/delve-wake --probe)` says `up` with the
+      machine on and `down` after `systemctl poweroff`. The backend powers the machine off
+      with the helper's `host.poweroff` and first cancels the waker's follow-ups
+      (`POST /api/v1/wake/cancel`), so a power-off right after a wake stays off.
     - **The backend** gives the app the waker's address and token (backend API 33):
       `DELVE_WAKE_URL=https://<the Pi's tailnet name>` and `DELVE_WAKE_TOKEN=<the token in
       the Pi's wake.env>` in `/etc/delve/env`, then `sudo systemctl restart
@@ -594,13 +606,13 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | Test | Where | What it proves |
 |---|---|---|
 | `tests/test_agentcards.py` | CI + host | plugin tool: validation, event building, JSONL store (temp dir) |
-| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it; the machine's state (D-63): failed and watched units per scope, the journal's errors grouped, which unit's journal may be read, `disk.status` on a made-up `/proc` and `/sys`; package transactions (D-65): `pacman.log` on a hand-written log, what is left out, the bounds of the answer; the actions (D-68): exact commands, the dry run's numbers, the refusals while pacman runs, the CPU's sensor on a made-up `/sys` |
+| `tests/test_delve_helper.py` | CI + host | privileged helper: request parsing, verb whitelist, job-id argument rules, exact commands, `systemctl show` / `nvidia-smi` / `hermes cron incidents` / `jobs.json` / `/proc` parsing on the samples in `tests/fixtures/system/`; the user side (D-62): its request rules, a verb through a real unix socket, the `-M` route without it; the machine's state (D-63): failed and watched units per scope, the journal's errors grouped, which unit's journal may be read, `disk.status` on a made-up `/proc` and `/sys`; package transactions (D-65): `pacman.log` on a hand-written log, what is left out, the bounds of the answer; the actions (D-68): exact commands, the dry run's numbers, the refusals while pacman runs, the CPU's sensor on a made-up `/sys`; `host.poweroff` (D-70): its exact command, asked twice, a failure, a reboot and a power-off refusing each other |
 | `tests/test_delve_smart.py` | CI + host | SMART summary (D-64): the scan, an NVMe and an ATA document, a disk that cannot be opened, a sleeping disk keeping its last values, no serial number in the file |
 | `tests/test_delve_desk.py` | CI + host | desktop agent: the exact `busctl` argv of the two verbs, text shown and not interpreted (leading dash, markup, control characters, lengths), replace and close by id, bad commands, the loopback-only setting, the backend's answers, the loop's pauses, nothing of a notification in the log |
 | `tests/test_delve_term.py` | CI + host | terminal reports: the loopback-only setting and the environment file, the bodies of `running` / `done` / `progress` (`37/120`, `45%`, a note), a backend that is away or refuses is silent and exit 0, `delve-progress` without `DELVE_JOB` does nothing; with a zsh: which command lines are not reported, and a real interactive shell on a pty against a recording backend (nothing under the floor, the heartbeat, the end with exit code and duration, no text for a leading space, the command's own progress under the hook's id, the prompt's other hooks still see `$?`, no job-control noise) |
 | `tests/test_delve_stt.py` | CI (stt job) + host | speech to text (D-66), with `delve-stt-fake` (the program with a stand-in for the model): the health answer, WAV at 8 / 16 / 44.1 / 48 kHz mono and stereo reaching the model as 16 kHz samples, the text tidied and in UTF-8, silence as an empty text, the length and size limits (the client still gets its answer), bad request lines, short and long bodies, audio that does not decode, a stalled client, nothing of the text in the log, the idle exit, the socket from systemd (fd 3), refusing to start without a socket or a model |
 | `tests/test_delve_tts.py` | CI + host | speech (D-67), the real program with a tone instead of the model (`DELVE_TTS_FAKE=1`, no torch): the health answer that loads nothing, a WAV whose length follows the text, `load` once, `busy` when the card's free memory is short (the reserve and the need), bad and too long requests, a failed generation costing one answer, a stalled client, requests waiting for a load, nothing of the text in the log, the idle exit, `unload` answering then exiting, the socket from systemd (fd 3), refusing to start without a socket, a model or the voice's text, `--say` into a file |
-| `tests/test_delve_wake.py` | CI + host | the waker (D-69): the MAC and the 102-byte magic packet, the settings and their refusals (a short token, a non-loopback listener, a broadcast that cannot reach the LAN, follow-ups that do not grow), three rounds per wake and none again within ten seconds, the follow-ups (sent after the answer, stopped by the next wake, none for a repeat, a failed one logged and the next still sent, none from the command line), a failed send keeping no state, who asked as the journal gets it, the HTTP side on the loopback (the token, 401 / 404 / 405 / 411 / 413, keep-alive), the real UDP sender on the loopback |
+| `tests/test_delve_wake.py` | CI + host | the waker (D-69): the MAC and the 102-byte magic packet, the settings and their refusals (a short token, a non-loopback listener, a broadcast that cannot reach the LAN, follow-ups that do not grow), three rounds per wake and none again within ten seconds, the follow-ups (sent after the answer, stopped by the next wake, none for a repeat, a failed one logged and the next still sent, none from the command line), a failed send keeping no state, who asked as the journal gets it, the HTTP side on the loopback (the token, 401 / 404 / 405 / 411 / 413, keep-alive), the real UDP sender on the loopback; the power probe and the cancel (D-70): the probe's settings and refusals (not a LAN address), up for connected / refused and down for a timeout / no route, the answer kept three seconds, 404 `not_configured` without it, the real probe on the loopback, a cancel stopping the follow-ups that are left (all, the rest, none) and a wake after it starting them again, both over HTTP with their 401 / 405, `--probe` |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
 | `tests/test_water_schema.py` | CI + host | `water` payload validator: ranges, types, time window, unknown fields |
 | `tests/test_water_level.py` | CI + host | gauge table parser against the synthetic fixture + 13 malformed variants |
@@ -707,6 +719,8 @@ desktop; RTX 3050 8 GB on a chipset x4 slot), 64K context, q8_0 KV cache, one sl
 - **Waking needs the Pi and the power.** A hung machine is not woken (no watchdog), a
   machine without power is not either - with "power on after power loss" it starts by
   itself when the power comes back. The waker answers only on the tailnet.
+- **"Up" means the machine's sshd answers on the LAN** (D-70). A machine that hangs with
+  its network still up reads as up; one whose firewall drops the port reads as down.
 
 ## License
 

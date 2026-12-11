@@ -13,6 +13,7 @@ through here, as fixed verbs:
     units.status  journal.errors  disk.status  journal.tail <scope:unit>
     pacman.log <unix time>
     hermes.restart  smart.refresh  pacman.cache_status  pacman.cache_clean  host.reboot
+    host.poweroff
 
 Request:  one JSON line  {"verb": "<verb>"}                       (at most 1 KiB)
           or, for the verbs that take one, {"verb": "<verb>", "arg": "<job id or preset>"}
@@ -61,8 +62,10 @@ waits for llama); smart.refresh starts delve-smart.service out of turn; pacman.c
 is a dry run of `paccache -rk2` (how many packages, how many bytes), pacman.cache_clean
 runs it in delve-paccache.service, as this sandbox cannot write the cache; host.reboot
 reboots the machine ten seconds later through a transient timer of the system manager, so
-the answer still leaves. The last two are refused while pacman holds its lock (`busy`).
-host.status also gives the CPU's temperature, from hwmon.
+the answer still leaves, and host.poweroff (D-70) powers it off the same way. The last
+three are refused while pacman holds its lock (`busy`), and a reboot and a power-off
+refuse each other while the other's timer waits (`busy`). host.status also gives the CPU's
+temperature, from hwmon.
 
 The user managers (D-62): what this helper asks of the llama user's and the agent's
 systemd it sends to that user's side, `delve-helper-user@<user>.socket` - this same file
@@ -1546,6 +1549,8 @@ PACCACHE_TIMEOUT_S = 25  # the unit's run; the helper itself has 40 s
 PACMAN_LOCK = "/var/lib/pacman/db.lck"  # replaced in tests
 REBOOT_UNIT = "delve-reboot"
 REBOOT_IN_S = 10  # the helper's answer and the backend's still leave before it
+POWEROFF_UNIT = "delve-poweroff"
+TRANSIENT_DIR = "/run/systemd/transient"  # where a waiting timer's unit file is; tests: tmp
 _PAC_NONE = "no candidate packages found"
 _PAC_COUNT = re.compile(r"finished(?: dry run)?: ([0-9]{1,7}) (?:candidates|packages removed)")
 _PAC_SIZE = re.compile(r"disk space saved: ([0-9]{1,9}(?:\.[0-9]{1,4})?) (B|KiB|MiB|GiB|TiB)\)")
@@ -1623,21 +1628,28 @@ def smart_refresh() -> dict[str, Any]:
     return {"started": True, "smart_at": smart_at}
 
 
-def host_reboot() -> dict[str, Any]:
-    """Reboots REBOOT_IN_S from now through a transient timer (`delve-reboot.timer`); asked
-    again before it fires, the first one stands. Never while pacman holds its lock: a
-    reboot in the middle of a transaction can leave the system without a kernel."""
+def _timer_waits(unit: str) -> bool:
+    return os.path.exists(os.path.join(TRANSIENT_DIR, f"{unit}.timer"))
+
+
+def _power_timer(unit: str, action: str, what: str, other: str, other_what: str) -> dict[str, Any]:
+    """`systemctl <action>` REBOOT_IN_S from now through a transient timer (`<unit>.timer`);
+    asked again before it fires, the first one stands. Never while pacman holds its lock -
+    stopping the machine in the middle of a transaction can leave it without a kernel - and
+    not while the other one's timer waits."""
     if _pacman_busy():
         raise HelperError("busy", "pacman is running")
+    if _timer_waits(other):
+        raise HelperError("busy", f"a {other_what} is on its way")
     argv = [
         SYSTEMD_RUN,
-        f"--unit={REBOOT_UNIT}",
+        f"--unit={unit}",
         f"--on-active={REBOOT_IN_S}s",
         "--timer-property=AccuracySec=1s",
-        "--description=Delve: reboot asked from the app",
+        f"--description=Delve: {what} asked from the app",
         "--",
         SYSTEMCTL,
-        "reboot",
+        action,
     ]
     p = RUN(argv, CONTROL_TIMEOUT_S)
     if p.returncode != 0:
@@ -1646,6 +1658,17 @@ def host_reboot() -> dict[str, Any]:
             return {"in_s": None, "already": True}
         raise HelperError("failed", msg)
     return {"in_s": REBOOT_IN_S, "already": False}
+
+
+def host_reboot() -> dict[str, Any]:
+    """Reboots ten seconds from now (`delve-reboot.timer`)."""
+    return _power_timer(REBOOT_UNIT, "reboot", "reboot", POWEROFF_UNIT, "power-off")
+
+
+def host_poweroff() -> dict[str, Any]:
+    """Powers the machine off ten seconds from now (`delve-poweroff.timer`, D-70). The
+    backend has cancelled the waker's follow-ups before asking."""
+    return _power_timer(POWEROFF_UNIT, "poweroff", "power-off", REBOOT_UNIT, "reboot")
 
 
 # --- dispatch -----------------------------------------------------------------------
@@ -1686,6 +1709,8 @@ def handle(verb: str, env: dict[str, str] | None = None, arg: str | None = None)
         return pacman_cache_clean()
     if verb == "host.reboot":
         return host_reboot()
+    if verb == "host.poweroff":
+        return host_poweroff()
     cfg = settings(env)
     if verb == "llama.status":
         return _show(cfg["llama_user"], cfg["llama_unit"])
@@ -1722,6 +1747,7 @@ VERBS = (
     "pacman.cache_status",
     "pacman.cache_clean",
     "host.reboot",
+    "host.poweroff",
 )
 ARG_VERBS = ("agent.cron.pause", "agent.cron.resume", "agent.cron.run")
 # verb -> (what its one argument must look like, how the error names it)
