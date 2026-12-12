@@ -1,8 +1,9 @@
 name: agentcards
-version: "0.3.0"
-description: "Delve tools: card publishing (publish_*_card) for the phone dashboard, page_fetch (one public web page, compact and bounded) and watch_manage (no-agent watcher jobs, on any public page through recipes)."
+version: "0.4.0"
+description: "Delve tools: card publishing (publish_*_card) for the phone dashboard, page_fetch (one public web page, compact and bounded), watch_manage (no-agent watcher jobs, on any public page through recipes) and notes (the user's notes from the Delve app: read, add, tick, move - never delete)."
 author: "csakos"
 provides_tools:
   - publish_water_card
   - page_fetch
   - watch_manage
+  - notes

@@ -21,14 +21,16 @@ def default_events_path() -> Path:
     return Path(home) / "cards" / "events.jsonl"
 
 
-def append_event(event: dict, path=None) -> Path:
+def append_event(event: dict, path=None, max_line: int = MAX_LINE) -> Path:
+    """One JSON line at the end of `path` (the card events by default). `max_line`: the
+    notes tool's events (J2) may be longer than a card."""
     p = Path(path) if path else default_events_path()
     p.parent.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
     if stat.S_IMODE(os.stat(p.parent).st_mode) != DIR_MODE:
         os.chmod(p.parent, DIR_MODE)
     data = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    if len(data) > MAX_LINE:
-        raise ValueError(f"event too large ({len(data)} > {MAX_LINE} bytes)")
+    if len(data) > max_line:
+        raise ValueError(f"event too large ({len(data)} > {max_line} bytes)")
     fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, FILE_MODE)
     try:
         if stat.S_IMODE(os.fstat(fd).st_mode) != FILE_MODE:

@@ -46,6 +46,7 @@ fixtures that pin the behaviour down.
                                 ├─ plugin agentcards → publish_water_card → cards/events.jsonl
                                 │                    page_fetch (one public page, bounded)
                                 │                    watch_manage → watches/<slug>.json + cron job
+                                │                    notes → reads /var/lib/delve-notes, writes cards/notes.jsonl
                                 └─ cron scheduler
                                      ├─ balaton-water (no-agent, 3×/day) → scripts/water_level.py
                                      │    └─ public lake gauge table → validate → cards/events.jsonl
@@ -165,6 +166,7 @@ etc/
   tmpfiles.d/delve-inbox.conf  the attachment inbox: 2750 delve:agent
   tmpfiles.d/delve-persona.conf  the personal profile's directory: 2750 delve:agent
   tmpfiles.d/delve-news.conf  the News feed list the backend writes: 2750 delve:agent
+  tmpfiles.d/delve-notes.conf  the notes' mirror the backend writes: 2750 delve:agent (D-71)
   delve/helper.env.example  users and units the helper controls
   delve/desk.env.example    the desktop agent's token (the operator's ~/.config/delve/desk.env)
   sudoers.d/agent.template  smartctl whitelist with @DISK_n@ placeholders
@@ -181,7 +183,8 @@ hermes/
   cron/news.sh              idempotent creation of the News collector's cron job
   cron/news-text.sh         idempotent creation of the News article-text job (N1c)
   plugins/agentcards/       Hermes plugin: card schema, validator, JSONL store, tools
-                            (publish_water_card, page_fetch, watch_manage), watchlib.py,
+                            (publish_water_card, page_fetch, watch_manage, notes -
+                            notes_tool.py, the user's notes, D-71), watchlib.py,
                             recipes.py (recipes on any page), render_page.py (headless
                             Chromium behind a filtering proxy; runs in its own venv),
                             newslib.py (the News collector: feeds -> batch files;
@@ -201,7 +204,7 @@ systemd/
   delve-backend.service     system unit for the backend, hardened (loopback only)
   delve-backend.service.d/  drop-ins: fcm.conf (outbound HTTPS), cards.conf (card store),
                             inbox.conf (attachment inbox), persona.conf (personal profile),
-                            news.conf (the News feed list)
+                            news.conf (the News feed list), notes.conf (the notes' mirror)
   delve-helper.socket, delve-helper@.service   socket-activated helper, one request each
   delve-helper-user@.socket, delve-helper-user@.service   the helper's side in a user's
                             own systemd (the operator, the agent), without a login session
@@ -600,6 +603,23 @@ This is a record of a working setup, not a turnkey installer. Paths use
     - **The test:** `systemctl poweroff`, Wake in the app (or the `--send` above), the boot
       push, the app connects, VNC shows the lock, unlock. `journalctl -u delve-wake` on the
       Pi has one line per wake, with who asked.
+28. **Notes (Delve J, D-71):** the user's notes live in the app and the backend
+    (delve-backend J1); the backend mirrors the live ones for the agent, and the agent's
+    `notes` tool reads them and adds, ticks and moves - never deletes:
+    ```sh
+    sudo install -m 0644 etc/tmpfiles.d/delve-notes.conf /etc/tmpfiles.d/
+    sudo systemd-tmpfiles --create delve-notes.conf
+    sudo install -m 0644 systemd/delve-backend.service.d/notes.conf /etc/systemd/system/delve-backend.service.d/
+    sudo systemctl daemon-reload && sudo systemctl restart delve-backend
+    sudo stat -c '%n %U:%G %A' /var/lib/delve-notes /var/lib/delve-notes/notes   # delve:agent drwxr-s---
+    ```
+    Then copy `hermes/plugins/agentcards/` to `~agent/.hermes/plugins/agentcards/` again
+    and `hermes/SOUL.md` to `~agent/.hermes/SOUL.md` (rule 6), and restart the gateway;
+    `/v1/toolsets` lists `notes` under `agentcards`. The tool's events go to
+    `~agent/.hermes/cards/notes.jsonl`, which the backend reads through the card
+    directory's mount (`cards.conf`). **The test:** a note in the app, then in a chat
+    "mit írtam fel …?" - the agent finds it; "írd fel a tejet a bevásárlólistára" - the
+    phone shows it within seconds, with the agent's mark.
 
 ## Tests
 
@@ -613,6 +633,7 @@ This is a record of a working setup, not a turnkey installer. Paths use
 | `tests/test_delve_stt.py` | CI (stt job) + host | speech to text (D-66), with `delve-stt-fake` (the program with a stand-in for the model): the health answer, WAV at 8 / 16 / 44.1 / 48 kHz mono and stereo reaching the model as 16 kHz samples, the text tidied and in UTF-8, silence as an empty text, the length and size limits (the client still gets its answer), bad request lines, short and long bodies, audio that does not decode, a stalled client, nothing of the text in the log, the idle exit, the socket from systemd (fd 3), refusing to start without a socket or a model |
 | `tests/test_delve_tts.py` | CI + host | speech (D-67), the real program with a tone instead of the model (`DELVE_TTS_FAKE=1`, no torch): the health answer that loads nothing, a WAV whose length follows the text, `load` once, `busy` when the card's free memory is short (the reserve and the need), bad and too long requests, a failed generation costing one answer, a stalled client, requests waiting for a load, nothing of the text in the log, the idle exit, `unload` answering then exiting, the socket from systemd (fd 3), refusing to start without a socket, a model or the voice's text, `--say` into a file |
 | `tests/test_delve_wake.py` | CI + host | the waker (D-69): the MAC and the 102-byte magic packet, the settings and their refusals (a short token, a non-loopback listener, a broadcast that cannot reach the LAN, follow-ups that do not grow), three rounds per wake and none again within ten seconds, the follow-ups (sent after the answer, stopped by the next wake, none for a repeat, a failed one logged and the next still sent, none from the command line), a failed send keeping no state, who asked as the journal gets it, the HTTP side on the loopback (the token, 401 / 404 / 405 / 411 / 413, keep-alive), the real UDP sender on the loopback; the power probe and the cancel (D-70): the probe's settings and refusals (not a LAN address), up for connected / refused and down for a timeout / no route, the answer kept three seconds, 404 `not_configured` without it, the real probe on the loopback, a cancel stopping the follow-ups that are left (all, the rest, none) and a wake after it starting them again, both over HTTP with their 401 / 405, `--probe` |
+| `tests/test_notes_tool.py` | CI + host | the notes tool (D-71): the backend's mirror read (the fixture is written by delve-backend's own writer, invented notes) - folders, search without accents, a note with its items; the events it appends (create, append, check, move) and their fields; what it refuses (no delete, no rewrite, no folder; unknown notes, folders and items, two items matching); a note it just made known before the mirror has it; the events file readable by the backend, the cards' line limit unchanged |
 | `tests/test_updates_check.py` | CI + host | `checkupdates` parser on a real 44-package output, `updates` payload validator |
 | `tests/test_water_schema.py` | CI + host | `water` payload validator: ranges, types, time window, unknown fields |
 | `tests/test_water_level.py` | CI + host | gauge table parser against the synthetic fixture + 13 malformed variants |

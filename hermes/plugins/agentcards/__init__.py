@@ -1,11 +1,11 @@
 """agentcards – Delve tools for the agent: card publishing (publish_*_card), page reading
-(page_fetch) and watchers (watch_manage)."""
+(page_fetch), watchers (watch_manage) and the user's notes (notes)."""
 from __future__ import annotations
 
 import json
 import logging
 
-from . import schemas, store, watch_tools
+from . import notes_tool, schemas, store, watch_tools
 
 logger = logging.getLogger(__name__)
 TOOLSET = "agentcards"
@@ -58,4 +58,13 @@ def register(ctx):
         schema=watch_tools.WATCH_MANAGE_SCHEMA,
         handler=manager.handle,
         emoji="👀",
+    )
+
+    notes = notes_tool.Notes()
+    ctx.register_tool(
+        name="notes",
+        toolset=TOOLSET,
+        schema=notes_tool.NOTES_SCHEMA,
+        handler=notes.handle,
+        emoji="🗒️",
     )

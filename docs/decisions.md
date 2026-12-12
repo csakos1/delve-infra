@@ -633,6 +633,25 @@ answers how many; a later wake starts them over. The app reaches the Pi with the
 already has (backend API 33); the backend gets the cancel in with the same token before it
 asks the helper.
 
+## Notes (Delve J)
+
+**D-71 The agent reads the user's notes from a mirror the backend writes, and changes them
+only through events the backend applies.** The notes live in the app and the backend
+(delve-backend J1: the phone works without the machine, the backend is where the copies
+meet). The agent gets them the way it gets the personal profile (D-56): the backend
+mirrors the live notes into `/var/lib/delve-notes` (2750 `delve:agent`) - `folders.md`,
+every folder with its id, kind and notes, and `notes/<id>.md`, a front matter and the
+text - and the agent's user can read the directory and not write it. Its `notes` tool
+(agentcards, stdlib only) reads the mirror - `folders`, `search` (accents and case aside),
+`read` - and writes what it does as one JSON line in `cards/notes.jsonl`, beside the card
+events, which the backend already reads through its read-only mount (no new mount, no
+token, no socket): `create`, `append`, `check` (an item by its text, or a task), `move`.
+The backend applies each line once (by its id) as "agent", and the app shows the agent's
+mark. There is no delete, no rewrite of what is written and no folder, so a model talked
+into something by a web page can add to the notes but cannot take anything away; every
+write is an addition or is undone in the app. The General chats' cloud models never get
+the notes.
+
 ## Rejected or deferred
 
 | Option | Outcome | Reason |
@@ -654,6 +673,9 @@ asks the helper.
 | The app's own connection as the machine's state | rejected | it cannot tell "off" from "the phone cannot reach home" or "the backend stopped"; the Pi asks the machine on the LAN (D-70) |
 | ICMP echo as the power probe | deferred | an unprivileged ICMP socket needs `net.ipv4.ping_group_range` to cover the waker's dynamic group; the sshd port answers through the firewall already (D-70) |
 | A power-off that also keeps the waker's follow-ups | rejected | they start a machine powered off within two minutes of a wake; the backend cancels them first (D-70) |
+| The agent writing the notes' files, or calling the backend's API with a token of its own | rejected | the files are a mirror the backend rewrites; a token would let a talked-into model do whatever the app may (delete included); events through the card directory carry only what the tool allows (D-71) |
+| Deleting or rewriting notes from the agent | rejected | not asked for, and a web page could talk the model into it; additions and ticks only (D-71) |
+| Folders made by the agent | deferred | not needed now; the user makes them in the app (D-71) |
 | A hardware watchdog for a hung machine | deferred | not asked for now; `RuntimeWatchdogSec=` with the board's watchdog, or a smart plug with "power on after power loss" (D-69) |
 | Backend running as `agent` | rejected | would see the agent's secrets |
 | Hermes web toolset (`web_search`/`web_extract`) | deferred | needs an outside provider; `page_fetch` covers reading (D-40); search maybe later via `ddgs` with `web.keyless_fallback: false` |
