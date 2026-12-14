@@ -32,6 +32,9 @@ Model presets: one systemd environment file per model in the llama user's
 symlink to the one `llama-server.service` loads. `llama.models` lists them, `llama.select`
 moves the symlink and nothing else: the backend stops and starts the unit around it. The
 directory is read as its owner, by running this file there as `--presets <dir> [<min ctx>]`.
+A preset with `DELVE_ENGINE=strata` names a preset of `strata launch` (`STRATA_PRESET`, D-72):
+its context, model files and pictures come from Strata's own file in the owner's
+`~/.config/strata/launch-presets/`, and `delve-model-server` starts it in the same unit.
 
 Settings come from the environment (`/etc/delve/helper.env`, see
 `etc/delve/helper.env.example`): LLAMA_USER, LLAMA_UNIT, AGENT_USER, HERMES_UNIT,
@@ -172,6 +175,14 @@ PRESET_LIST_MAX = 256 * 1024
 MIN_CTX = 65536
 MAX_MIN_CTX = 4 * 1024 * 1024
 THINKING_MODES = ("toggle", "always", "none")
+ENGINES = ("llama", "strata")  # what serves a preset: llama-server, or `strata launch` (D-72)
+STRATA_PRESET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+STRATA_PRESET_DIR = ".config/strata/launch-presets"  # in the presets' owner's home
+STRATA_SCHEMA = "strata.launch/1"
+STRATA_PRESET_MAX_BYTES = 64 * 1024
+STRATA_VISION = ("on", "gpu", "cpu")  # `vision` values of a Strata preset that read pictures
+STRATA_MODEL_SUFFIXES = (".gguf", ".strata")
+STRATA_DIR_MAX = 256  # entries of a model folder looked at
 USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 UNIT_RE = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
 BIN_RE = re.compile(r"(?:/[A-Za-z0-9_.+-]+){1,16}")
@@ -807,20 +818,47 @@ def _one_line(value: str | None, limit: int) -> str | None:
     return text[:limit] or None
 
 
+def _row(
+    name: str, env: dict[str, str], engine: str, *, file: str | None, ctx: int | None,
+    vision: bool, size: int | None, reason: str | None,
+) -> dict[str, Any]:
+    thinking = (env.get("DELVE_THINKING") or "toggle").lower()
+    return {
+        "name": name,
+        "engine": engine,
+        "file": file or None,
+        "label": _one_line(env.get("DELVE_LABEL"), 60),
+        "note": _one_line(env.get("DELVE_NOTE"), 80),
+        "ctx": ctx if ctx and ctx > 0 else None,
+        "vision": vision,
+        "thinking": thinking if thinking in THINKING_MODES else "toggle",
+        "size_bytes": size,
+        "usable": reason is None,
+        "reason": reason,
+    }
+
+
 def preset_row(
-    name: str, env: dict[str, str], size_of: Callable[[str], int | None], min_ctx: int = MIN_CTX
+    name: str,
+    env: dict[str, str],
+    size_of: Callable[[str], int | None],
+    min_ctx: int = MIN_CTX,
+    strata: StrataFiles | None = None,
 ) -> dict[str, Any]:
     """One preset -> what the backend shows. Only the model's file name leaves, never its
     path. `size_of(path)` is the file size or None when it is not a readable file. The
-    reason keeps its name when `min_ctx` is above 64K: the backend and the app know it."""
+    reason keeps its name when `min_ctx` is above 64K: the backend and the app know it.
+    A Strata preset (`DELVE_ENGINE=strata`) is read through `strata` (D-72)."""
+    engine = (env.get("DELVE_ENGINE") or "llama").strip().lower()
+    if engine == "strata":
+        return strata_row(name, env, strata if strata is not None else StrataFiles(), min_ctx)
     model = env.get("LLAMA_ARG_MODEL") or ""
     mmproj = env.get("LLAMA_ARG_MMPROJ") or ""
     ctx = _int(env.get("LLAMA_ARG_CTX_SIZE"))
     size = size_of(model) if model.startswith("/") else None
-    thinking = (env.get("DELVE_THINKING") or "toggle").lower()
     reason = None
-    if not model.startswith("/"):
-        reason = "no_model"
+    if engine != "llama" or not model.startswith("/"):
+        reason = "no_model"  # an engine delve-model-server does not know serves nothing
     elif size is None:
         reason = "model_missing"
     elif mmproj and (not mmproj.startswith("/") or size_of(mmproj) is None):
@@ -829,18 +867,88 @@ def preset_row(
         reason = "no_context"
     elif ctx < max(min_ctx, MIN_CTX):
         reason = "context_below_64k"
-    return {
-        "name": name,
-        "file": os.path.basename(model) or None,
-        "label": _one_line(env.get("DELVE_LABEL"), 60),
-        "note": _one_line(env.get("DELVE_NOTE"), 80),
-        "ctx": ctx if ctx and ctx > 0 else None,
-        "vision": bool(mmproj) and reason != "mmproj_missing",
-        "thinking": thinking if thinking in THINKING_MODES else "toggle",
-        "size_bytes": size,
-        "usable": reason is None,
-        "reason": reason,
-    }
+    return _row(name, env, "llama", file=os.path.basename(model), ctx=ctx,
+                vision=bool(mmproj) and reason != "mmproj_missing", size=size, reason=reason)
+
+
+class StrataFiles:
+    """What a Strata preset's row reads from the disk, as the presets' owner (the scan)."""
+
+    def __init__(self, home: str | None = None) -> None:
+        self.home = home if home is not None else pwd.getpwuid(os.getuid()).pw_dir
+
+    def preset(self, name: str) -> dict[str, Any] | None:
+        """The preset `strata launch --save-preset` wrote; None when it is missing, too large
+        or not one."""
+        path = os.path.join(self.home, STRATA_PRESET_DIR, name + ".json")
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read(STRATA_PRESET_MAX_BYTES + 1)
+            data = json.loads(text) if len(text) <= STRATA_PRESET_MAX_BYTES else None
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("schema") != STRATA_SCHEMA:
+            return None
+        return data
+
+    def model(self, path: str) -> tuple[str, int] | None:
+        """(the file name the model goes by, the bytes of its files) for one model file or a
+        folder of them (GGUF shards: the first one's name); None when there is no model."""
+        size = _file_size(path)
+        if size is not None:
+            return os.path.basename(path), size
+        try:
+            entries = sorted(os.listdir(path))[:STRATA_DIR_MAX]
+        except OSError:
+            return None
+        files = []
+        for entry in entries:
+            if entry.lower().endswith(STRATA_MODEL_SUFFIXES):
+                size = _file_size(os.path.join(path, entry))
+                if size is not None:
+                    files.append((entry, size))
+        if not files:
+            return None
+        first = next((f for f, _ in files if "-00001-of-" in f), files[0][0])
+        return first, sum(n for _, n in files)
+
+
+def strata_row(
+    name: str, env: dict[str, str], strata: StrataFiles, min_ctx: int = MIN_CTX
+) -> dict[str, Any]:
+    """A Strata preset's row (D-72): `STRATA_PRESET` names the preset of `strata launch`;
+    the context, the model and pictures are what that file says."""
+    preset = (env.get("STRATA_PRESET") or "").strip()
+    data = strata.preset(preset) if STRATA_PRESET_RE.fullmatch(preset) else None
+    file = None
+    size = ctx = None
+    vision = False
+    reason = None
+    if data is None:
+        reason = "no_model"
+    else:
+        raw_ctx = data.get("context")
+        if isinstance(raw_ctx, int) and not isinstance(raw_ctx, bool) and raw_ctx > 0:
+            ctx = raw_ctx
+        vision = data.get("vision") in STRATA_VISION
+        path = data.get("model_path")
+        if isinstance(path, str) and path:
+            found = strata.model(path) if path.startswith("/") else None
+            if found is None:
+                reason = "model_missing"
+            else:
+                file, size = found
+        else:  # a model Strata downloaded keeps its place in Strata's own folder
+            model = data.get("model")
+            file = model if isinstance(model, str) and model else None
+            reason = None if file else "no_model"
+        if reason is None:
+            if ctx is None:
+                reason = "no_context"
+            elif ctx < max(min_ctx, MIN_CTX):
+                reason = "context_below_64k"
+    return _row(name, env, "strata", file=file, ctx=ctx, vision=vision, size=size,
+                reason=reason)
 
 
 def _file_size(path: str) -> int | None:
@@ -851,7 +959,9 @@ def _file_size(path: str) -> int | None:
     return st.st_size if os.path.isfile(path) else None
 
 
-def scan_presets(directory: str, min_ctx: int = MIN_CTX) -> dict[str, Any]:
+def scan_presets(
+    directory: str, min_ctx: int = MIN_CTX, strata: StrataFiles | None = None
+) -> dict[str, Any]:
     """Runs as the directory's owner (`--presets <dir>`): every `<preset>.env` and the
     preset `active.env` points to (None when it is missing or points elsewhere)."""
     try:
@@ -871,7 +981,10 @@ def scan_presets(directory: str, min_ctx: int = MIN_CTX) -> dict[str, Any]:
                 text = f.read(PRESET_MAX_BYTES)
         except OSError:
             continue
-        models.append(preset_row(name, parse_env_file(text), _file_size, min_ctx))
+        env = parse_env_file(text)
+        if strata is None and (env.get("DELVE_ENGINE") or "").strip().lower() == "strata":
+            strata = StrataFiles()
+        models.append(preset_row(name, env, _file_size, min_ctx, strata))
         if len(models) >= PRESET_MAX_COUNT:
             break
     active = None
@@ -888,8 +1001,8 @@ def scan_presets(directory: str, min_ctx: int = MIN_CTX) -> dict[str, Any]:
     return {"active": active, "models": models}
 
 
-PRESET_FIELDS = ("name", "file", "label", "note", "ctx", "vision", "thinking", "size_bytes",
-                 "usable", "reason")  # fmt: skip
+PRESET_FIELDS = ("name", "engine", "file", "label", "note", "ctx", "vision", "thinking",
+                 "size_bytes", "usable", "reason")  # fmt: skip
 
 
 def parse_presets(text: str) -> dict[str, Any]:
@@ -917,6 +1030,8 @@ def parse_presets(text: str) -> dict[str, Any]:
             out[k] = str(out[k])[:limit] if out[k] else None
         if out["thinking"] not in THINKING_MODES:
             out["thinking"] = "toggle"
+        if out["engine"] not in ENGINES:
+            out["engine"] = "llama"
         models.append(out)
     if not isinstance(active, str) or not any(m["name"] == active for m in models):
         active = None

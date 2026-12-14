@@ -614,9 +614,163 @@ class Presets(Base):
         self.assertTrue(helper.PRESET_RE.fullmatch("qwen38-27b-iq4xs"))
         with open(os.path.join(ROOT, "systemd", "llama-server.service"), encoding="utf-8") as f:
             unit = f.read()
-        for needed in ("EnvironmentFile=%h/.config/delve/llama/active.env", "$LLAMA_EXTRA_ARGS",
-                       "--host 127.0.0.1", "--port 8080", "-np 1"):
+        for needed in ("EnvironmentFile=%h/.config/delve/llama/active.env",
+                       "ExecStart=%h/.local/bin/delve-model-server %h/src/llama.cpp/build/bin/llama-server",
+                       "Restart=on-failure"):
             self.assertIn(needed, unit)
+        # what must not vary with the model is on delve-model-server's command line (D-72)
+        with open(os.path.join(ROOT, "bin", "delve-model-server"), encoding="utf-8") as f:
+            server = f.read()
+        for needed in ("$LLAMA_EXTRA_ARGS --host 127.0.0.1 --port \"$PORT\" -np 1 --jinja --metrics",
+                       "PORT=8080", "--port \"$PORT\" --access local"):
+            self.assertIn(needed, server)
+
+    def test_shipped_strata_preset_is_usable(self) -> None:
+        with open(os.path.join(ROOT, "llama", "presets", "flashnext-strata-128k.env.example"), encoding="utf-8") as f:
+            env = helper.parse_env_file(f.read())
+        self.assertTrue(helper.PRESET_RE.fullmatch("flashnext-strata-128k"))
+        saved = {"schema": "strata.launch/1", "context": 131072, "vision": "off",
+                 "model_path": "/home/operator/models/flashnext/IQ3_XXS", "model": "IQ3_XXS"}
+        fake = FakeStrata({env["STRATA_PRESET"]: saved},
+                          {saved["model_path"]: ("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 1)})
+        row = helper.preset_row("flashnext-strata-128k", env, lambda _path: None, 131072, fake)
+        self.assertEqual((row["usable"], row["engine"], row["ctx"], row["vision"], row["thinking"]),
+                         (True, "strata", 131072, False, "toggle"))
+        self.assertNotIn("LLAMA_ARG_MODEL", env)
+
+
+class FakeStrata:
+    """StrataFiles from dicts; records which presets were asked for."""
+
+    def __init__(self, presets: dict, models: dict) -> None:
+        self.presets, self.models, self.asked = presets, models, []
+
+    def preset(self, name: str) -> dict | None:
+        self.asked.append(name)
+        return self.presets.get(name)
+
+    def model(self, path: str) -> tuple[str, int] | None:
+        return self.models.get(path)
+
+
+class StrataPresets(unittest.TestCase):
+    """A preset that `delve-model-server` serves with `strata launch` (D-72)."""
+
+    SHARD = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+    GOOD = {"schema": "strata.launch/1", "context": 131072, "model_path": "/m/IQ3_XXS",
+            "vision": "off", "model": "IQ3_XXS", "port": 8091}
+
+    def fake(self) -> FakeStrata:
+        g = self.GOOD
+        return FakeStrata(
+            {"fn": g, "pics": dict(g, vision="gpu"), "small": dict(g, context=32768),
+             "noctx": dict(g, context=None), "strctx": dict(g, context="128k"),
+             "boolctx": dict(g, context=True), "gone": dict(g, model_path="/m/gone"),
+             "rel": dict(g, model_path="m/IQ3_XXS"), "official": dict(g, model_path=None),
+             "nothing": dict(g, model_path=None, model=None)},
+            {"/m/IQ3_XXS": (self.SHARD, 75_840_000_000)},
+        )
+
+    def test_rows(self) -> None:
+        cases = [
+            ("fn", True, None, False), ("pics", True, None, True),
+            ("small", False, "context_below_64k", False), ("noctx", False, "no_context", False),
+            ("strctx", False, "no_context", False), ("boolctx", False, "no_context", False),
+            ("gone", False, "model_missing", False), ("rel", False, "model_missing", False),
+            ("official", True, None, False), ("nothing", False, "no_model", False),
+            ("missing", False, "no_model", False),
+        ]
+        for preset, usable, reason, vision in cases:
+            with self.subTest(preset=preset):
+                row = helper.preset_row("p", {"DELVE_ENGINE": "strata", "STRATA_PRESET": preset},
+                                        {}.get, strata=self.fake())
+                self.assertEqual((row["usable"], row["reason"], row["vision"], row["engine"]),
+                                 (usable, reason, vision, "strata"))
+        row = helper.preset_row("fn", {"DELVE_ENGINE": " Strata ", "STRATA_PRESET": "fn",
+                                       "DELVE_LABEL": "Flash-Next (Strata)", "DELVE_THINKING": "none"},
+                                {}.get, strata=self.fake())
+        self.assertEqual((row["file"], row["size_bytes"], row["ctx"], row["label"], row["thinking"]),
+                         (self.SHARD, 75_840_000_000, 131072, "Flash-Next (Strata)", "none"))
+        self.assertEqual(helper.preset_row("o", {"DELVE_ENGINE": "strata", "STRATA_PRESET": "official"},
+                                           {}.get, strata=self.fake())["file"], "IQ3_XXS")
+        self.assertNotIn("/m/", json.dumps(row))  # the path stays on the host
+        # the bar of LLAMA_MIN_CTX holds for Strata too
+        row = helper.preset_row("p", {"DELVE_ENGINE": "strata", "STRATA_PRESET": "fn"}, {}.get,
+                                262144, self.fake())
+        self.assertEqual(row["reason"], "context_below_64k")
+        # what the scan prints is what llama.models accepts
+        self.assertEqual(helper.parse_presets(json.dumps({"active": None, "models": [row]}))["models"], [row])
+
+    def test_bad_names_read_nothing(self) -> None:
+        fake = self.fake()
+        for preset in ("", "../fn", "fn/x", "-fn", ".fn", "a b", "x" * 65, "fn\nx"):
+            with self.subTest(preset=preset):
+                row = helper.preset_row("p", {"DELVE_ENGINE": "strata", "STRATA_PRESET": preset},
+                                        {}.get, strata=fake)
+                self.assertEqual(row["reason"], "no_model")
+        self.assertEqual(fake.asked, [])
+        helper.preset_row("p", {"DELVE_ENGINE": "strata", "STRATA_PRESET": "x" * 64}, {}.get, strata=fake)
+        self.assertEqual(fake.asked, ["x" * 64])  # 64 characters is still a name
+
+    def test_engines(self) -> None:
+        sizes = {"/m/a.gguf": 1}
+        base = {"LLAMA_ARG_MODEL": "/m/a.gguf", "LLAMA_ARG_CTX_SIZE": "98304"}
+        for engine, usable in (("", True), ("llama", True), ("LLAMA", True), ("docker", False)):
+            with self.subTest(engine=engine):
+                row = helper.preset_row("p", dict(base, DELVE_ENGINE=engine), sizes.get)
+                self.assertEqual((row["usable"], row["engine"]), (usable, "llama"))
+        self.assertEqual(helper.preset_row("p", dict(base, DELVE_ENGINE="docker"), sizes.get)["reason"], "no_model")
+        rows = [{"name": "a", "engine": "strata"}, {"name": "b", "engine": "docker"}, {"name": "c"}]
+        out = helper.parse_presets(json.dumps({"active": "a", "models": rows}))["models"]
+        self.assertEqual([m["engine"] for m in out], ["strata", "llama", "llama"])
+
+    def test_files(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as home:
+            pdir = os.path.join(home, ".config", "strata", "launch-presets")
+            os.makedirs(pdir)
+            models = os.path.join(home, "models", "IQ3_XXS")
+            os.makedirs(models)
+            for name, size in ((self.SHARD.replace("00001", "00002"), 7), (self.SHARD, 5),
+                               ("README.md", 100), ("x.gguf.part", 100)):
+                with open(os.path.join(models, name), "wb") as f:
+                    f.write(b"x" * size)
+            single = os.path.join(home, "models", "One-Q4_K_M.gguf")
+            with open(single, "wb") as f:
+                f.write(b"x" * 3)
+
+            def write(name: str, text: str) -> None:
+                with open(os.path.join(pdir, name + ".json"), "w", encoding="utf-8") as f:
+                    f.write(text)
+
+            write("fn", json.dumps(dict(self.GOOD, model_path=models)))
+            write("schema", json.dumps(dict(self.GOOD, schema="strata.launch/2")))
+            write("list", "[1, 2]")
+            write("broken", "{")
+            write("big", json.dumps(dict(self.GOOD, pad="x" * (64 * 1024))))
+            files = helper.StrataFiles(home)
+            self.assertEqual(files.preset("fn")["context"], 131072)
+            for name in ("schema", "list", "broken", "big", "missing"):
+                with self.subTest(name=name):
+                    self.assertIsNone(files.preset(name))
+            self.assertEqual(files.model(models), (self.SHARD, 12))
+            self.assertEqual(files.model(single), ("One-Q4_K_M.gguf", 3))
+            os.makedirs(os.path.join(home, "empty"))
+            for path in (os.path.join(home, "empty"), os.path.join(home, "nowhere")):
+                self.assertIsNone(files.model(path))
+
+            # the scan reads the Strata preset of a `.env` that names one
+            presets = os.path.join(home, ".config", "delve", "llama")
+            os.makedirs(presets)
+            with open(os.path.join(presets, "fn-strata.env"), "w", encoding="utf-8") as f:
+                f.write("DELVE_ENGINE=strata\nSTRATA_PRESET=fn\nDELVE_LABEL=Flash-Next (Strata)\n")
+            os.symlink("fn-strata.env", os.path.join(presets, "active.env"))
+            out = helper.scan_presets(presets, 131072, files)
+            self.assertEqual(out["active"], "fn-strata")
+            m = out["models"][0]
+            self.assertEqual((m["engine"], m["usable"], m["file"], m["size_bytes"], m["label"]),
+                             ("strata", True, self.SHARD, 12, "Flash-Next (Strata)"))
 
 
 CRON_LIST_ARGV = (

@@ -61,7 +61,7 @@ fixtures that pin the behaviour down.
 
 | Component | Runs as | Listens on | Started by |
 |---|---|---|---|
-| `llama-server` | operator user | `127.0.0.1:8080` | systemd **user** unit, linger |
+| `llama-server` (or Strata, for a Strata preset - D-72) | operator user | `127.0.0.1:8080` | systemd **user** unit, linger |
 | Hermes gateway + API server | dedicated `agent` user | `127.0.0.1:8642` | systemd user unit + drop-in, linger |
 | `balaton-water`, `arch-updates`, `watch:*` jobs | `agent` (inside the gateway's scheduler) | – | Hermes cron, `--no-agent` |
 | `delve-backend` | system user `delve` | `127.0.0.1:8700`; tailnet via `tailscale serve` | system unit (`systemd/delve-backend.service`) |
@@ -121,6 +121,8 @@ bin/
                             it at once with hyprlock; a manual login is not locked (D-69)
   delve-env                 writes /etc/delve/env from a development env file
   delve-helper              root helper for the backend: fixed verbs over a unix socket
+  delve-model-server        llama-server.service's ExecStart: llama-server for a llama.cpp
+                            preset, `strata launch` on 8080 for a Strata one (D-72)
   delve-smart               SMART summary of every disk, for the helper to read (D-64)
   delve-desk                desktop agent in the operator's session: shows the phone's
                             notifications with their apps' icons (two verbs, asks the
@@ -175,6 +177,7 @@ etc/
   tlp.d/50-delve-wol.conf   TLP leaves Wake-on-LAN alone (D-69, step 27)
 llama/
   presets/                  one environment file per model for llama-server.service
+                            (a Strata preset names a preset of `strata launch`, D-72)
 hermes/
   SOUL.md                   identity + "Operating rules"
   config.fragments.yaml     curated, secret-free excerpt of the agent's config.yaml
@@ -200,7 +203,8 @@ ops/
   post-boot-check.sh        full health check after a reboot
 persona.example/           the format of the personal profile, with an invented person
 systemd/
-  llama-server.service      user unit for the model server (loads the active preset)
+  llama-server.service      user unit for the model server (loads the active preset,
+                            through delve-model-server)
   delve-backend.service     system unit for the backend, hardened (loopback only)
   delve-backend.service.d/  drop-ins: fcm.conf (outbound HTTPS), cards.conf (card store),
                             inbox.conf (attachment inbox), persona.conf (personal profile),
@@ -238,7 +242,10 @@ This is a record of a working setup, not a turnkey installer. Paths use
    (fill in the paths) and
    `ln -sfn qwen38-27b-iq4xs.env ~/.config/delve/llama/active.env`; the unit loads whatever
    `active.env` points to. One file per model; the Delve app switches between them (D-49).
-   Check: `curl -s 127.0.0.1:8080/health`.
+   The unit starts `bin/delve-model-server` (`install -m 0755 bin/delve-model-server
+   ~/.local/bin/`), which runs llama-server - or, for a preset with `DELVE_ENGINE=strata`
+   (`llama/presets/flashnext-strata-128k.env.example`), `strata launch` on the same port
+   (D-72). Check: `curl -s 127.0.0.1:8080/health`.
 3. **`agent` user** (no password, member of `systemd-journal`, linger), Hermes Agent
    installed into it (pinned version, "Blank Slate", custom OpenAI-compatible endpoint).
 4. **Configuration:** apply the keys in `hermes/config.fragments.yaml`, then verify:

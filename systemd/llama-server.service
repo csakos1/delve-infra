@@ -1,15 +1,17 @@
 [Unit]
-Description=llama.cpp server (the model preset ~/.config/delve/llama/active.env points to)
+Description=Model server: llama.cpp or Strata, as the preset ~/.config/delve/llama/active.env says
 After=network.target
 
 [Service]
 # The model and all that depends on it (context, GPU split, KV cache, sampling, projector)
 # come from the active preset: LLAMA_ARG_* variables that llama-server reads itself, plus
-# LLAMA_EXTRA_ARGS for switches that take no value (llama/presets/, D-49). What must not
-# vary with the model stays here on the command line, which wins over the environment.
+# LLAMA_EXTRA_ARGS for switches that take no value (llama/presets/, D-49). A preset with
+# DELVE_ENGINE=strata names a preset of `strata launch` instead (D-72). delve-model-server
+# starts the one or the other; what must not vary with the model (host, port 8080, the
+# single slot, the metrics endpoint) is on its command line, which wins over the
+# environment. A stop is systemd's SIGTERM to every process of the unit, Strata's included.
 EnvironmentFile=%h/.config/delve/llama/active.env
-ExecStart=%h/src/llama.cpp/build/bin/llama-server $LLAMA_EXTRA_ARGS \
-  --host 127.0.0.1 --port 8080 -np 1 --jinja --metrics
+ExecStart=%h/.local/bin/delve-model-server %h/src/llama.cpp/build/bin/llama-server
 Restart=on-failure
 RestartSec=10
 

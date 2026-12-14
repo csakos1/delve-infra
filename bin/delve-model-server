@@ -1,0 +1,112 @@
+#!/bin/sh
+# The model server of llama-server.service (D-49, D-72): the one the active preset names.
+#
+#   ExecStart=%h/.local/bin/delve-model-server %h/src/llama.cpp/build/bin/llama-server
+#
+# A llama.cpp preset (no DELVE_ENGINE, or DELVE_ENGINE=llama): llama-server takes this
+# process's place, with the preset's LLAMA_EXTRA_ARGS and then what must not vary with the
+# model - host, port, the single slot, the template engine, the metrics endpoint. The rest
+# comes from the preset's LLAMA_ARG_* variables, which llama-server reads itself; its
+# command line wins over them, so a preset cannot move the port.
+#
+# A Strata preset (DELVE_ENGINE=strata, STRATA_PRESET=<a preset of `strata launch`>):
+# `strata launch --preset <name> --no-tui --port 8080 --access local` sets the engine up and
+# returns once the model is loaded (80-85 s for Flash-Next; the port stays closed until
+# then, which the backend and wait-llama.sh read as "not up yet"). The engine (strata-host)
+# and the process in front of it that holds the port stay in this unit's cgroup. This
+# script then waits until either is gone and exits 1, so systemd stops what is left and
+# restarts the unit (Restart=on-failure). A stop needs nothing of its own: systemd sends
+# SIGTERM to every process of the unit, and Strata's end on it in 1-2 s.
+#
+# Two Strata engines do not fit the memory: one that runs already (a manual
+# `strata launch`, on another port) makes the start fail with its PID, and the backend goes
+# back to the previous preset after the restarts it allows. STRATA_BIN names the CLI
+# (default ~/.local/bin/strata). POSIX sh; nothing is written anywhere.
+
+set -f # LLAMA_EXTRA_ARGS is split into words on purpose, and never globbed
+
+PROG=delve-model-server
+PORT=8080
+
+say() { echo "$PROG: $*" >&2; }
+# alive: the process exists and is not a zombie waiting for its parent
+alive() {
+    case $(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1) in
+    '' | Z | X) return 1 ;;
+    esac
+}
+engines() {
+    for pid in $(pgrep -x strata-host); do
+        alive "$pid" && echo "$pid"
+    done
+}
+die() {
+    say "$*"
+    exit 1
+}
+
+[ $# -eq 1 ] || die "usage: $PROG <llama-server binary>"
+
+engine=$(printf '%s' "${DELVE_ENGINE:-llama}" | tr '[:upper:]' '[:lower:]')
+case $engine in
+llama)
+    [ -x "$1" ] || die "$1 is not an executable file"
+    # shellcheck disable=SC2086
+    exec "$1" $LLAMA_EXTRA_ARGS --host 127.0.0.1 --port "$PORT" -np 1 --jinja --metrics
+    ;;
+strata) ;;
+*) die "DELVE_ENGINE=$DELVE_ENGINE is neither llama nor strata" ;;
+esac
+
+preset=${STRATA_PRESET-}
+case $preset in
+'' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) die "STRATA_PRESET='$preset' is not a Strata preset name" ;;
+esac
+[ "${#preset}" -le 64 ] || die "STRATA_PRESET is longer than 64 characters"
+strata=${STRATA_BIN:-$HOME/.local/bin/strata}
+[ -x "$strata" ] || die "$strata is not an executable file (STRATA_BIN)"
+
+running=$(engines | tr '\n' ' ')
+[ -z "$running" ] || die "a Strata engine runs already (strata-host ${running% }); stop it first: strata launch --stop --preset NAME"
+
+say "starting the Strata preset $preset on 127.0.0.1:$PORT"
+"$strata" launch --preset "$preset" --no-tui --port "$PORT" --access local </dev/null ||
+    die "strata launch failed (exit $?)"
+
+# This unit's processes, from its cgroup; empty where that cannot be read (then any
+# strata-host is ours: one that ran before the launch was refused above).
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)
+procs=""
+if [ -n "$cg" ] && [ "$cg" != / ] && [ -r "/sys/fs/cgroup$cg/cgroup.procs" ]; then
+    procs=" $(tr '\n' ' ' <"/sys/fs/cgroup$cg/cgroup.procs")"
+fi
+ours() {
+    [ -z "$procs" ] && return 0
+    case $procs in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
+host=""
+for pid in $(engines); do
+    ours "$pid" && host=$pid
+done
+[ -n "$host" ] || die "strata launch returned, but no strata-host of this unit runs"
+
+# the process in front of the engine: its parent, when that is one of ours too
+front=$(sed 's/.*) //' "/proc/$host/stat" 2>/dev/null | cut -d' ' -f2)
+case $front in
+'' | *[!0-9]* | 0 | 1 | "$$") front="" ;;
+*)
+    if [ -z "$procs" ]; then
+        [ "$(cat "/proc/$front/comm" 2>/dev/null)" != systemd ] || front=""
+    else
+        ours "$front" || front=""
+    fi
+    ;;
+esac
+
+say "Strata serves on 127.0.0.1:$PORT (strata-host $host${front:+, in front of it $front})"
+while alive "$host" && { [ -z "$front" ] || alive "$front"; }; do
+    sleep 2
+done
+die "the Strata engine is gone (strata-host $host${front:+, front $front})"

@@ -303,6 +303,36 @@ names the bar; the helper passes it to the scan (`--presets <dir> <min ctx>`). I
 raise the 64K of D-04, and the reason stays `context_below_64k`: the backend and the app
 know that name. Whoever changes Hermes's `context_length` changes `LLAMA_MIN_CTX` with it.
 
+**D-72 A preset may name a Strata preset; the same unit serves it.** Qwen3.8-Flash-Next is
+fast only on Strata (experts in RAM, DFlash2 drafter: ~60 tok/s on code, ~1 300-1 500 tok/s
+prompt, against ~20 and 110-200 with llama.cpp), and Strata speaks the same HTTP:
+OpenAI-compatible chat with tools, streaming, `chat_template_kwargs` for thinking,
+`response_format` with a JSON schema, an unknown `model` field and any API key accepted,
+one request at a time (DFlash2; a second one waits, as with `-np 1`), and `/health`,
+`/props`, `/slots`, `/metrics` in its own shape. So a Strata model is a preset like the
+others: a `.env` in the same folder with `DELVE_ENGINE=strata` and `STRATA_PRESET=<name>`,
+listed, selected and switched to by the helper and the backend as before, served by the
+same `llama-server.service` on the same 127.0.0.1:8080 - Hermes, `wait-llama.sh`, the
+backend's switch and its going back, the voice's wait and the Caddy route do not change.
+The unit starts `bin/delve-model-server`, which `exec`s llama-server for a llama.cpp preset
+(the switches that must not vary with the model moved there from the unit, still winning
+over `LLAMA_ARG_*`) and for a Strata preset runs
+`strata launch --preset <name> --no-tui --port 8080 --access local`. That command returns
+once the model is loaded (80-85 s for Flash-Next, page cache cold or warm; the port is
+closed until then, which the backend and `wait-llama.sh` already read as "not up yet")
+and leaves two processes in the unit's cgroup: the engine (`strata-host`) and the process
+in front of it that holds the port. The script waits until either is gone and exits 1, so
+systemd stops the rest and restarts the unit. A stop is systemd's SIGTERM to every process
+of the unit (measured: 1.5 s, the 40 GiB of pinned RAM free again) - stopping only the
+engine would leave the front holding 8080 and llama-server could not bind it. The engine's
+own settings (model files, context, GPU order and split, drafter, pictures) stay in
+Strata's preset (`~/.config/strata/launch-presets/<name>.json`, schema `strata.launch/1`);
+the helper's scan reads its context, model files and `vision` from there for the app, so
+nothing is written twice. Its port is not used: `--port 8080` holds for that start, so a
+manual `strata launch --preset <name>` keeps its own - though not at the same time, as two
+engines do not fit the RAM: a start next to a running `strata-host` fails with its PID.
+earlyoom's `--avoid` names `strata-host` beside `llama-server`.
+
 ## Desktop agent (Delve DA2)
 
 **D-52 A desktop agent in the operator's session, with two verbs.** Showing the phone's
@@ -686,6 +716,8 @@ the notes.
 | Playwright `route()` as the URL guard | rejected | it does not see redirect targets; a proxy does (D-46) |
 | Terminal through the backend | rejected | the backend runs sandboxed as `delve`; it must not hold a shell of the operator (D-48) |
 | `llama-server` router mode for switching models | rejected | the `model` field would select the model for every caller (D-49) |
+| A second unit (or the helper) for Strata, or Strata on its own port in the Delve config | rejected | every caller (Hermes, the backend, `wait-llama.sh`, Caddy) knows one unit and 8080; one unit with a script in front changes none of them (D-72) |
+| Running the engine command `strata launch` builds, without `launch` | rejected | it names the engine's and the control's versioned folders, which `strata update` replaces; `launch` rebuilds it from the preset (D-72) |
 | KDE Connect for notifications and the clipboard | rejected | a second app on the phone and its own pairing; everything about the machine stays in one app |
 | Backend connecting to a socket of the desktop agent | rejected | the sandbox cannot see the session, the `delve` group would open the helper (D-53) |
 | Hermes' own `memory` toolset as the profile's store | deferred | only the agent would see it (not the General chats) and the 27B would write it unsupervised; kept off, to be looked at again for "remember this" (D-56) |
