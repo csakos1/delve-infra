@@ -1,6 +1,7 @@
 """bin/delve-model-server offline tests: the llama-server command line of a llama.cpp
-preset, and for a Strata preset the launch, the refusal next to another engine and the
-exit once the engine or the process in front of it is gone (D-72).
+preset, for a Strata preset the launch, the refusal next to another engine and the
+exit once the engine or the process in front of it is gone (D-72), and for a Project Maya
+preset its command line (D-73).
 
 No GPU, no Strata: a fake `strata` starts a front process with a stand-in `strata-host`
 (a copy of `sleep` under that name). The Strata cases are skipped while a real strata-host
@@ -111,7 +112,7 @@ class Llama(Base):
                     self.assertEqual(f.read().splitlines()[1:3], ["--host", "127.0.0.1"])
         p = self.run_server({"DELVE_ENGINE": "docker"}, llama)
         self.assertEqual(p.returncode, 1)
-        self.assertIn("neither llama nor strata", p.stderr)
+        self.assertIn("is not llama, strata or maya", p.stderr)
 
     def test_usage(self) -> None:
         for args in ((), ("a", "b")):
@@ -122,6 +123,76 @@ class Llama(Base):
         p = self.run_server({}, os.path.join(self.dir, "missing"))
         self.assertEqual(p.returncode, 1)
         self.assertIn("not an executable", p.stderr)
+
+
+def real_maya_runs() -> bool:
+    return subprocess.run(["pgrep", "^maya-"], capture_output=True, check=False).returncode == 0
+
+
+FAKE_MAYA = """#!/bin/sh
+{
+    echo "pid=$$"
+    echo "cwd=$(pwd)"
+    echo "display=${DISPLAY-unset}/${WAYLAND_DISPLAY-unset}"
+    for a in "$@"; do echo "$a"; done
+} > "$OUT"
+"""
+
+
+@unittest.skipIf(real_maya_runs(), "a real Maya engine runs on this machine")
+class Maya(Base):
+    def setUp(self) -> None:
+        super().setUp()
+        self.maya = os.path.join(self.dir, "project-maya")
+        os.makedirs(self.maya)
+        path = os.path.join(self.maya, "maya.sh")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(FAKE_MAYA)
+        os.chmod(path, 0o755)
+        with open(os.path.join(self.maya, "maya-ds4.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.out = os.path.join(self.dir, "argv")
+        self.env.update(DELVE_ENGINE="maya", MAYA_DIR=self.maya, MAYA_CONFIG="maya-ds4.json",
+                        OUT=self.out, DISPLAY=":0", WAYLAND_DISPLAY="wayland-1")
+
+    def test_command_line(self) -> None:
+        p = subprocess.Popen([SERVER, "/nonexistent/llama-server"], env=self.env,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        _, err = p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("starting Maya with maya-ds4.json on 127.0.0.1:8080", err)
+        with open(self.out, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        # exec, in Maya's folder, without a display (no browser window)
+        self.assertEqual(lines[:3], [f"pid={p.pid}", f"cwd={os.path.realpath(self.maya)}",
+                                     "display=unset/unset"])
+        self.assertEqual(lines[3:], ["--config", os.path.join(self.maya, "maya-ds4.json"),
+                                     "--port", "8080", "--host", "127.0.0.1"])
+
+    def test_another_engine_is_refused(self) -> None:
+        engine = os.path.join(self.dir, "maya-ds4")
+        shutil.copy(shutil.which("sleep") or "/bin/sleep", engine)
+        other = subprocess.Popen([engine, "60"])
+        try:
+            p = self.run_server({}, "/nonexistent/llama-server")
+        finally:
+            other.kill()
+            other.wait()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn(f"a Maya engine runs already ({other.pid})", p.stderr)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_settings_refused_before_anything_runs(self) -> None:
+        for env in ({"MAYA_DIR": ""}, {"MAYA_DIR": "project-maya"},
+                    {"MAYA_DIR": os.path.join(self.dir, "missing")}, {"MAYA_CONFIG": ""},
+                    {"MAYA_CONFIG": "../maya-ds4.json"}, {"MAYA_CONFIG": "-x.json"},
+                    {"MAYA_CONFIG": "a b.json"}, {"MAYA_CONFIG": "a;id.json"},
+                    {"MAYA_CONFIG": "maya-ds4.yaml"}, {"MAYA_CONFIG": "missing.json"},
+                    {"MAYA_CONFIG": "x" * 65 + ".json"}):
+            with self.subTest(env=env):
+                p = self.run_server(env, "/nonexistent/llama-server")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertFalse(os.path.exists(self.out))
 
 
 @unittest.skipIf(real_engine_runs(), "a real strata-host runs on this machine")

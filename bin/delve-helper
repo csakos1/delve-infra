@@ -35,6 +35,10 @@ directory is read as its owner, by running this file there as `--presets <dir> [
 A preset with `DELVE_ENGINE=strata` names a preset of `strata launch` (`STRATA_PRESET`, D-72):
 its context, model files and pictures come from Strata's own file in the owner's
 `~/.config/strata/launch-presets/`, and `delve-model-server` starts it in the same unit.
+A preset with `DELVE_ENGINE=maya` names a Project Maya checkout and the config its setup
+wrote there (`MAYA_DIR`, `MAYA_CONFIG`, D-73): the context and the model's folder come from
+that config. `DELVE_ORDER=<number>` in any preset places it in the list: lower first,
+presets without one after those, by name.
 
 Settings come from the environment (`/etc/delve/helper.env`, see
 `etc/delve/helper.env.example`): LLAMA_USER, LLAMA_UNIT, AGENT_USER, HERMES_UNIT,
@@ -175,7 +179,8 @@ PRESET_LIST_MAX = 256 * 1024
 MIN_CTX = 65536
 MAX_MIN_CTX = 4 * 1024 * 1024
 THINKING_MODES = ("toggle", "always", "none")
-ENGINES = ("llama", "strata")  # what serves a preset: llama-server, or `strata launch` (D-72)
+# what serves a preset: llama-server, `strata launch` (D-72) or Project Maya (D-73)
+ENGINES = ("llama", "strata", "maya")
 STRATA_PRESET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 STRATA_PRESET_DIR = ".config/strata/launch-presets"  # in the presets' owner's home
 STRATA_SCHEMA = "strata.launch/1"
@@ -183,6 +188,9 @@ STRATA_PRESET_MAX_BYTES = 64 * 1024
 STRATA_VISION = ("on", "gpu", "cpu")  # `vision` values of a Strata preset that read pictures
 STRATA_MODEL_SUFFIXES = (".gguf", ".strata")
 STRATA_DIR_MAX = 256  # entries of a model folder looked at
+MAYA_CONFIG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json")
+MAYA_CONFIG_MAX_BYTES = 256 * 1024
+MAYA_ON = ("on", "1", "true", "yes")  # MAYA_VISION values: the model reads pictures
 USER_RE = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 UNIT_RE = re.compile(r"[A-Za-z0-9_.@-]{1,128}")
 BIN_RE = re.compile(r"(?:/[A-Za-z0-9_.+-]+){1,16}")
@@ -848,10 +856,13 @@ def preset_row(
     """One preset -> what the backend shows. Only the model's file name leaves, never its
     path. `size_of(path)` is the file size or None when it is not a readable file. The
     reason keeps its name when `min_ctx` is above 64K: the backend and the app know it.
-    A Strata preset (`DELVE_ENGINE=strata`) is read through `strata` (D-72)."""
+    A Strata preset (`DELVE_ENGINE=strata`, D-72) and a Maya one (`DELVE_ENGINE=maya`,
+    D-73) are read through `strata`."""
     engine = (env.get("DELVE_ENGINE") or "llama").strip().lower()
     if engine == "strata":
         return strata_row(name, env, strata if strata is not None else StrataFiles(), min_ctx)
+    if engine == "maya":
+        return maya_row(name, env, strata if strata is not None else StrataFiles(), min_ctx)
     model = env.get("LLAMA_ARG_MODEL") or ""
     mmproj = env.get("LLAMA_ARG_MMPROJ") or ""
     ctx = _int(env.get("LLAMA_ARG_CTX_SIZE"))
@@ -872,7 +883,8 @@ def preset_row(
 
 
 class StrataFiles:
-    """What a Strata preset's row reads from the disk, as the presets' owner (the scan)."""
+    """What a Strata or Maya preset's row reads from the disk, as the presets' owner (the
+    scan)."""
 
     def __init__(self, home: str | None = None) -> None:
         self.home = home if home is not None else pwd.getpwuid(os.getuid()).pw_dir
@@ -888,6 +900,19 @@ class StrataFiles:
         except (OSError, ValueError):
             return None
         if not isinstance(data, dict) or data.get("schema") != STRATA_SCHEMA:
+            return None
+        return data
+
+    def maya(self, directory: str, config: str) -> dict[str, Any] | None:
+        """The config Maya's setup wrote into its checkout (`maya-<model>.json`); None when
+        it is missing, too large or not one."""
+        try:
+            with open(os.path.join(directory, config), encoding="utf-8", errors="replace") as f:
+                text = f.read(MAYA_CONFIG_MAX_BYTES + 1)
+            data = json.loads(text) if len(text) <= MAYA_CONFIG_MAX_BYTES else None
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("args"), list):
             return None
         return data
 
@@ -951,6 +976,61 @@ def strata_row(
                 reason=reason)
 
 
+def _maya_arg(data: dict[str, Any], flag: str) -> int | None:
+    """The number after `flag` in the engine's arguments of a Maya config."""
+    args = data["args"]
+    for i, arg in enumerate(args[:-1]):
+        if arg == flag:
+            return _int(args[i + 1]) if isinstance(args[i + 1], str) else None
+    return None
+
+
+def maya_row(
+    name: str, env: dict[str, str], files: StrataFiles, min_ctx: int = MIN_CTX
+) -> dict[str, Any]:
+    """A Project Maya preset's row (D-73): `MAYA_DIR` is Maya's checkout and `MAYA_CONFIG`
+    the config its setup wrote there. The context is the engine's `--max-context`, the
+    model the GGUF files of the installer's `model_dir`; `MAYA_VISION=on` says it reads
+    pictures (the config does not)."""
+    directory = (env.get("MAYA_DIR") or "").strip()
+    config = (env.get("MAYA_CONFIG") or "").strip()
+    named = (
+        BIN_RE.fullmatch(directory) is not None
+        and "/../" not in directory + "/"
+        and "/./" not in directory + "/"
+        and MAYA_CONFIG_RE.fullmatch(config) is not None
+    )
+    data = files.maya(directory, config) if named else None
+    file = None
+    size = ctx = None
+    reason = None
+    if data is None:
+        reason = "no_model"
+    else:
+        ctx = _maya_arg(data, "--max-context")
+        installer = data.get("installer")
+        path = installer.get("model_dir") if isinstance(installer, dict) else None
+        found = files.model(path) if isinstance(path, str) and path.startswith("/") else None
+        if found is None:
+            reason = "model_missing"
+        else:
+            file, size = found
+            if ctx is None or ctx <= 0:
+                reason = "no_context"
+            elif ctx < max(min_ctx, MIN_CTX):
+                reason = "context_below_64k"
+    vision = (env.get("MAYA_VISION") or "").strip().lower() in MAYA_ON
+    return _row(name, env, "maya", file=file, ctx=ctx, vision=vision, size=size, reason=reason)
+
+
+def preset_order(env: dict[str, str]) -> int | None:
+    """`DELVE_ORDER`: the preset's place in the list (0..9999); None without a usable one."""
+    raw = (env.get("DELVE_ORDER") or "").strip()
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 4:
+        return None
+    return int(raw)
+
+
 def _file_size(path: str) -> int | None:
     try:
         st = os.stat(path)
@@ -963,12 +1043,14 @@ def scan_presets(
     directory: str, min_ctx: int = MIN_CTX, strata: StrataFiles | None = None
 ) -> dict[str, Any]:
     """Runs as the directory's owner (`--presets <dir>`): every `<preset>.env` and the
-    preset `active.env` points to (None when it is missing or points elsewhere)."""
+    preset `active.env` points to (None when it is missing or points elsewhere). The rows
+    come by `DELVE_ORDER`, those without one after them, by name."""
     try:
         names = sorted(os.listdir(directory))
     except FileNotFoundError:
         return {"active": None, "models": []}
     models = []
+    order: dict[str, int] = {}
     for entry in names:
         name = entry[: -len(PRESET_SUFFIX)]
         if not entry.endswith(PRESET_SUFFIX) or entry == ACTIVE_LINK or not PRESET_RE.fullmatch(name):
@@ -982,11 +1064,15 @@ def scan_presets(
         except OSError:
             continue
         env = parse_env_file(text)
-        if strata is None and (env.get("DELVE_ENGINE") or "").strip().lower() == "strata":
+        if strata is None and (env.get("DELVE_ENGINE") or "").strip().lower() in ("strata", "maya"):
             strata = StrataFiles()
         models.append(preset_row(name, env, _file_size, min_ctx, strata))
+        place = preset_order(env)
+        if place is not None:
+            order[name] = place
         if len(models) >= PRESET_MAX_COUNT:
             break
+    models.sort(key=lambda m: (m["name"] not in order, order.get(m["name"], 0), m["name"]))
     active = None
     link = os.path.join(directory, ACTIVE_LINK)
     if os.path.islink(link):

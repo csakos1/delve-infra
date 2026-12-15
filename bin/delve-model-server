@@ -18,9 +18,17 @@
 # restarts the unit (Restart=on-failure). A stop needs nothing of its own: systemd sends
 # SIGTERM to every process of the unit, and Strata's end on it in 1-2 s.
 #
-# Two Strata engines do not fit the memory: one that runs already (a manual
-# `strata launch`, on another port) makes the start fail with its PID, and the backend goes
-# back to the previous preset after the restarts it allows. STRATA_BIN names the CLI
+# A Project Maya preset (DELVE_ENGINE=maya, MAYA_DIR=<its checkout>, MAYA_CONFIG=<the
+# config its setup wrote there, e.g. maya-ds4.json>, D-73): `maya.sh --config <file> --port
+# 8080 --host 127.0.0.1` takes this process's place. It starts Maya's server, which starts
+# the engine (maya-ds4 for DeepSeek) and stays in front of it; the port opens once the
+# model is loaded (about a minute). The port and the host hold for this start only - the
+# config keeps its own port for a manual start - and without DISPLAY and WAYLAND_DISPLAY
+# Maya opens no browser. Systemd's SIGTERM ends all of it in a few seconds.
+#
+# Two engines do not fit the memory: a Strata or Maya one that runs already (a manual
+# start, on another port) makes the start fail with its PID, and the backend goes back to
+# the previous preset after the restarts it allows. STRATA_BIN names the CLI
 # (default ~/.local/bin/strata). POSIX sh; nothing is written anywhere.
 
 set -f # LLAMA_EXTRA_ARGS is split into words on purpose, and never globbed
@@ -40,6 +48,12 @@ engines() {
         alive "$pid" && echo "$pid"
     done
 }
+# Maya's engines are named after the model family: maya-ds4, maya-hy4, ...
+maya_engines() {
+    for pid in $(pgrep '^maya-'); do
+        alive "$pid" && echo "$pid"
+    done
+}
 die() {
     say "$*"
     exit 1
@@ -54,8 +68,30 @@ llama)
     # shellcheck disable=SC2086
     exec "$1" $LLAMA_EXTRA_ARGS --host 127.0.0.1 --port "$PORT" -np 1 --jinja --metrics
     ;;
+maya)
+    dir=${MAYA_DIR-}
+    config=${MAYA_CONFIG-}
+    case $dir in
+    /*) ;;
+    *) die "MAYA_DIR='$dir' is not an absolute path" ;;
+    esac
+    case $config in
+    '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._-]*) die "MAYA_CONFIG='$config' is not a config's file name" ;;
+    *.json) ;;
+    *) die "MAYA_CONFIG='$config' is not a .json file" ;;
+    esac
+    [ "${#config}" -le 69 ] || die "MAYA_CONFIG is longer than 69 characters"
+    [ -x "$dir/maya.sh" ] || die "$dir/maya.sh is not an executable file (MAYA_DIR)"
+    [ -r "$dir/$config" ] || die "$dir/$config cannot be read (MAYA_CONFIG)"
+    running=$(maya_engines | tr '\n' ' ')
+    [ -z "$running" ] || die "a Maya engine runs already (${running% }); stop it first"
+    cd "$dir" || die "cannot enter $dir"
+    unset DISPLAY WAYLAND_DISPLAY # no browser window
+    say "starting Maya with $config on 127.0.0.1:$PORT"
+    exec ./maya.sh --config "$dir/$config" --port "$PORT" --host 127.0.0.1
+    ;;
 strata) ;;
-*) die "DELVE_ENGINE=$DELVE_ENGINE is neither llama nor strata" ;;
+*) die "DELVE_ENGINE=$DELVE_ENGINE is not llama, strata or maya" ;;
 esac
 
 preset=${STRATA_PRESET-}

@@ -773,6 +773,113 @@ class StrataPresets(unittest.TestCase):
                              ("strata", True, self.SHARD, 12, "Flash-Next (Strata)"))
 
 
+class MayaPresets(unittest.TestCase):
+    """A preset that `delve-model-server` serves with Project Maya, and the list's order
+    (D-73)."""
+
+    SHARDS = ("DeepSeek-V4.1-Flash-1017-Maya-XS-v2-IQ1_S-00001-of-00003.gguf",
+              "DeepSeek-V4.1-Flash-1017-Maya-XS-v2-IQ1_S-00002-of-00003.gguf")
+
+    def home(self) -> str:
+        import shutil
+        import tempfile
+
+        home = tempfile.mkdtemp(prefix="maya-")
+        self.addCleanup(shutil.rmtree, home, True)
+        self.maya = os.path.join(home, "src", "project-maya")
+        self.models = os.path.join(home, "models", "Maya-XS")
+        os.makedirs(self.maya)
+        os.makedirs(os.path.join(self.models, "maya-ds4"))  # the pack: a folder, not a model
+        for name, size in zip(self.SHARDS, (5, 7), strict=True):
+            with open(os.path.join(self.models, name), "wb") as f:
+                f.write(b"x" * size)
+        return home
+
+    def config(self, name: str, **change: object) -> None:
+        data: dict[str, object] = {
+            "exe": os.path.join(self.maya, "build", "maya-ds4"),
+            "args": ["--pack", os.path.join(self.models, "maya-ds4"), "--max-context", "131072",
+                     "--tp", "1"],
+            "port": 8092,
+            "installer": {"family": "deepseek", "model_dir": self.models},
+        }
+        data.update(change)
+        with open(os.path.join(self.maya, name), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def row(self, config: str, min_ctx: int = helper.MIN_CTX, **env: str) -> dict:
+        base = {"DELVE_ENGINE": "maya", "MAYA_DIR": self.maya, "MAYA_CONFIG": config}
+        return helper.preset_row("ds", dict(base, **env), {}.get, min_ctx, helper.StrataFiles(self.home_dir))
+
+    def test_rows(self) -> None:
+        self.home_dir = self.home()
+        self.config("maya-ds4.json")
+        row = self.row("maya-ds4.json", 131072, DELVE_LABEL="DeepSeek v4.1 Flash", MAYA_VISION="on")
+        self.assertEqual((row["usable"], row["engine"], row["file"], row["size_bytes"], row["ctx"],
+                          row["vision"], row["label"], row["thinking"]),
+                         (True, "maya", self.SHARDS[0], 12, 131072, True, "DeepSeek v4.1 Flash", "toggle"))
+        self.assertFalse(self.row("maya-ds4.json")["vision"])  # the config does not say
+        self.config("small.json", args=["--max-context", "65536"])
+        self.assertEqual(self.row("small.json")["reason"], None)
+        self.assertEqual(self.row("small.json", 131072)["reason"], "context_below_64k")
+        self.config("noctx.json", args=["--tp", "1", "--max-context"])
+        self.assertEqual(self.row("noctx.json")["reason"], "no_context")
+        self.config("gone.json", installer={"model_dir": os.path.join(self.home_dir, "nowhere")})
+        self.assertEqual(self.row("gone.json")["reason"], "model_missing")
+        self.config("bare.json", installer=None)
+        self.assertEqual(self.row("bare.json")["reason"], "model_missing")
+        self.config("noargs.json", args="--max-context 131072")
+        with open(os.path.join(self.maya, "broken.json"), "w", encoding="utf-8") as f:
+            f.write("{")
+        for config in ("noargs.json", "broken.json", "missing.json", "", "../x.json", "a b.json",
+                       "maya-ds4.yaml", "-x.json", "x" * 65 + ".json"):
+            with self.subTest(config=config):
+                row = self.row(config)
+                self.assertEqual((row["usable"], row["reason"], row["engine"]), (False, "no_model", "maya"))
+        for directory in ("", "src/project-maya", self.maya + "/../project-maya", "/a b"):
+            with self.subTest(directory=directory):
+                self.assertEqual(self.row("maya-ds4.json", MAYA_DIR=directory)["reason"], "no_model")
+        out = helper.parse_presets(json.dumps({"active": None, "models": [{"name": "a", "engine": "maya"}]}))
+        self.assertEqual(out["models"][0]["engine"], "maya")
+
+    def test_shipped_maya_preset(self) -> None:
+        with open(os.path.join(ROOT, "llama", "presets", "deepseek-maya-128k.env.example"), encoding="utf-8") as f:
+            env = helper.parse_env_file(f.read())
+        self.assertTrue(helper.PRESET_RE.fullmatch("deepseek-maya-128k"))
+        self.assertEqual((env["DELVE_ENGINE"], env["MAYA_CONFIG"], env["MAYA_VISION"]),
+                         ("maya", "maya-ds4.json", "on"))
+        self.assertTrue(helper.MAYA_CONFIG_RE.fullmatch(env["MAYA_CONFIG"]))
+        self.assertEqual(helper.preset_order(env), 90)
+        self.assertNotIn("LLAMA_ARG_MODEL", env)
+        with open(os.path.join(ROOT, "bin", "delve-model-server"), encoding="utf-8") as f:
+            self.assertIn('exec ./maya.sh --config "$dir/$config" --port "$PORT" --host 127.0.0.1', f.read())
+
+    def test_order(self) -> None:
+        for raw, want in (("3", 3), (" 07 ", 7), ("0", 0), ("9999", 9999), ("", None), ("10000", None),
+                          ("-1", None), ("1.5", None), ("x", None), ("٣", None)):
+            with self.subTest(raw=raw):
+                self.assertEqual(helper.preset_order({"DELVE_ORDER": raw}), want)
+        self.assertIsNone(helper.preset_order({}))
+        self.home_dir = self.home()
+        self.config("maya-ds4.json")
+        presets = os.path.join(self.home_dir, "presets")
+        os.makedirs(presets)
+        gguf = os.path.join(self.models, self.SHARDS[0])
+        llama = f"LLAMA_ARG_MODEL={gguf}\nLLAMA_ARG_CTX_SIZE=131072\n"
+        for name, text in (("a", llama), ("b", llama + "DELVE_ORDER=20\n"), ("c", llama + "DELVE_ORDER=x\n"),
+                           ("d", llama + "DELVE_ORDER=1\n"), ("e", llama + "DELVE_ORDER=20\n"),
+                           ("ds", f"DELVE_ENGINE=maya\nMAYA_DIR={self.maya}\nMAYA_CONFIG=maya-ds4.json\n"
+                                  "DELVE_ORDER=9\n")):
+            with open(os.path.join(presets, name + ".env"), "w", encoding="utf-8") as f:
+                f.write(text)
+        os.symlink("ds.env", os.path.join(presets, "active.env"))
+        out = helper.scan_presets(presets, 131072, helper.StrataFiles(self.home_dir))
+        self.assertEqual([m["name"] for m in out["models"]], ["d", "ds", "b", "e", "a", "c"])
+        self.assertEqual(out["active"], "ds")
+        self.assertTrue(all(m["usable"] for m in out["models"]), out["models"])
+        self.assertNotIn("order", out["models"][0])  # the place is the list's, not a field
+
+
 CRON_LIST_ARGV = (
     "/usr/bin/systemd-run", "--user", "-M", "agent@", "--pipe", "--wait", "--quiet",
     "--collect", "--", "/usr/bin/cat", "--", "/home/agent/.hermes/cron/jobs.json",

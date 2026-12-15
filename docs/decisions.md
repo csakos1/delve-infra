@@ -333,6 +333,30 @@ manual `strata launch --preset <name>` keeps its own - though not at the same ti
 engines do not fit the RAM: a start next to a running `strata-host` fails with its PID.
 earlyoom's `--avoid` names `strata-host` beside `llama-server`.
 
+**D-73 A preset may name a Project Maya config; presets have an order.** DeepSeek-V4.1-Flash
+(748 B) runs here only on Project Maya (its Maya-XS quant, part of the experts read from
+the SSD: ~9-12 tok/s written, ~70-100 tok/s read - a model for hard single questions, not
+for the agent's daily work). Maya's server speaks the same HTTP as Strata's: OpenAI chat
+with tools and streaming, `chat_template_kwargs.enable_thinking`, `response_format` with a
+JSON schema, any `model` and key, one request at a time, `/props` with an alias and no
+file, `/slots` without a task id and `/metrics` as JSON with the same `live`, `totals` and
+`requests` - so the backend reads it as it reads Strata (its `/health` has no `loaded` but
+`unloaded`). The preset is a `.env` with `DELVE_ENGINE=maya`, `MAYA_DIR=<the checkout>` and
+`MAYA_CONFIG=<the config the setup wrote there>`; `delve-model-server` `exec`s
+`./maya.sh --config <dir>/<config> --port 8080 --host 127.0.0.1` in that folder, without
+`DISPLAY` and `WAYLAND_DISPLAY` (no browser). Measured with 1.2.16: ready in 56 s (the port
+is closed until then), the port and the host hold for that start and the config is not
+rewritten, so a manual start keeps the config's own port; SIGTERM to the process group
+ends the server, the engine (`maya-ds4`) and its GPU watcher in 3.4 s with exit 0. A start
+next to a running `maya-*` engine fails with its PID. The helper's scan reads the context
+(the engine's `--max-context`) and the model's folder (`installer.model_dir`: its GGUF
+shards) from the config; `MAYA_VISION=on` in the preset says it reads pictures, which the
+config does not name. earlyoom's `--avoid` names `maya-ds4` too.
+The app lists presets in the order the scan gives them, which was by file name.
+`DELVE_ORDER=<0-9999>` in a preset now places it: lower first, presets without one after
+those, by name - no file is renamed, so `active.env`, the benchmarks and the backend's
+record of the last preset keep their names.
+
 ## Desktop agent (Delve DA2)
 
 **D-52 A desktop agent in the operator's session, with two verbs.** Showing the phone's

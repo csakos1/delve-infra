@@ -33,8 +33,9 @@ systemd --user                                   systemd --user           (linge
 - The model server belongs to the operator because the model files and the build live
   there. The agent user only reaches it over HTTP on localhost.
 - `llama-server.service` runs `delve-model-server`: llama-server for a llama.cpp preset,
-  `strata launch --preset <name> --port 8080` for a Strata one (D-72). Either way it is
-  the same unit and the same 127.0.0.1:8080.
+  `strata launch --preset <name> --port 8080` for a Strata one (D-72), `maya.sh --config
+  <file> --port 8080` for a Project Maya one (D-73). Whichever it is, it is the same unit
+  and the same 127.0.0.1:8080.
 - The agent user cannot read the operator's home; the operator cannot read the agent's.
   Files are exchanged through `/tmp` (tmpfs, sticky bit). Operator-side scripts in
   `ops/` reach the agent with `sudo machinectl shell agent@ …`.
